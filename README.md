@@ -11,8 +11,6 @@
 
 <p align="center">
   <a href="https://github.com/Nfinds/colorway/actions/workflows/ci.yml"><img src="https://github.com/Nfinds/colorway/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/platform-Windows_11-0B0B0C" alt="Windows 11">
-  <img src="https://img.shields.io/badge/written_in-Rust-0B0B0C" alt="Rust">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B0B0C" alt="MIT license"></a>
 </p>
 
