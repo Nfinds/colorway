@@ -1,0 +1,1091 @@
+//! The state of the window, its background work and the frame around the views.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align, Key, Modifiers, ViewportCommand};
+
+use crate::actions::{self, Action, Live, Snapshot};
+use crate::assign;
+use crate::config::{AppConfig, ColorPreset, ProfileDef};
+use crate::engine::Report;
+use crate::ipc;
+use crate::jellyfin::Status;
+use crate::modesig::Scan;
+
+use super::automation::Automation;
+use super::backend::{Backend, MonitorSnap};
+use super::color_lab::{Lab, Pending};
+use super::model::{self, LabStatus};
+use super::palette::Palette;
+use super::system::System;
+use super::theme::{self, icon, Tokens};
+use super::widgets::{self, Btn};
+use super::DashboardTab;
+
+/// How long a result or an undo line stays.
+pub const SHOWN_FOR: Duration = Duration::from_secs(8);
+/// The window width below which the rail becomes a top bar.
+pub const NARROW: f32 = 760.0;
+
+pub enum Event {
+    Displays {
+        monitors: Vec<MonitorSnap>,
+        differences: Vec<String>,
+        jellyfin: Status,
+    },
+    Applied {
+        profile: String,
+        report: Report,
+    },
+    Lab(LabStatus),
+    Scanned {
+        ticket: u64,
+        scan: Option<Scan>,
+    },
+    JellyfinTested(Status),
+    Snapshot(Box<Snapshot>, bool),
+    Assigned {
+        change: AssignChange,
+        saved: Result<(), String>,
+    },
+}
+
+/// A change of app assignments with what the window says afterwards.
+#[derive(Debug, Clone)]
+pub struct AssignChange {
+    pub actions: Vec<Action>,
+    /// The sentence of the undo line and how to take the change back.
+    pub undo: Option<(String, Vec<Action>)>,
+    pub place: Place,
+}
+
+/// Where an assignment was changed, so the result shows there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Place {
+    LastApp,
+    YourApps,
+}
+
+pub struct UndoLine {
+    pub place: Place,
+    pub text: String,
+    pub actions: Vec<Action>,
+    pub until: Instant,
+}
+
+/// A control the command palette asks to focus.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Focus {
+    Brightness(String),
+    Compare,
+    LearnScan,
+    RuleTest,
+}
+
+pub struct App {
+    pub backend: Arc<dyn Backend>,
+    ctx: egui::Context,
+    events: Receiver<Event>,
+    sender: Sender<Event>,
+    /// Presets for the live preview; the newest one wins.
+    pub preview: Sender<(String, ColorPreset)>,
+    /// The Color Lab is open, so the tray waits to re-apply the profile.
+    lab_open: Arc<AtomicBool>,
+
+    pub view: DashboardTab,
+    pub cfg: AppConfig,
+    pub config_problem: Option<String>,
+    pub active: Option<ProfileDef>,
+    pub auto: bool,
+    pub autostart: bool,
+
+    pub monitors: Vec<MonitorSnap>,
+    pub loaded: bool,
+    pub checking: bool,
+    pub checked_at: String,
+    pub differences: Vec<String>,
+    pub jellyfin: Status,
+
+    pub applying: Option<String>,
+    /// A profile chosen while one was being applied; it follows.
+    pub queued: Option<String>,
+    /// When the last apply finished, for the closing ring.
+    pub applied_at: Option<f64>,
+    pub apply_errors: Vec<String>,
+    pub apply_result: Option<(String, Instant)>,
+    /// A failure that has no place of its own in the current view.
+    pub notice: Option<(String, Instant)>,
+    /// A brightness waiting to be written: display, percent, due time.
+    pub brightness: Option<(String, i32, Instant)>,
+
+    /// The state of the tray and whether it came from a running one.
+    pub snapshot: Option<(Snapshot, bool)>,
+    pub undo: Option<UndoLine>,
+    pub assign_error: Option<(String, AssignChange)>,
+    pub focus: Option<Focus>,
+    /// A profile was applied in the Color Lab: the next read tells what the display shows.
+    lab_stale: bool,
+
+    pub lab: Lab,
+    pub automation: Automation,
+    pub system: System,
+    pub palette: Palette,
+
+    close_confirmed: bool,
+}
+
+/// The lab worker: only the newest of the waiting presets is shown.
+fn preview_worker(
+    backend: Arc<dyn Backend>,
+    ctx: egui::Context,
+    done: Sender<Event>,
+) -> Sender<(String, ColorPreset)> {
+    let (tx, rx) = mpsc::channel::<(String, ColorPreset)>();
+    thread::spawn(move || {
+        while let Ok(mut next) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                next = newer;
+            }
+            let status = backend.preview(&next.0, &next.1);
+            if done.send(Event::Lab(status)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+    tx
+}
+
+impl App {
+    pub fn new(
+        backend: Arc<dyn Backend>,
+        ctx: egui::Context,
+        view: DashboardTab,
+        lab_open: Arc<AtomicBool>,
+    ) -> Self {
+        let (sender, events) = mpsc::channel();
+        let preview = preview_worker(Arc::clone(&backend), ctx.clone(), sender.clone());
+        let cfg = backend.config();
+        let mut app = Self {
+            config_problem: backend.config_problem(),
+            active: backend.active_profile(),
+            auto: backend.auto_enabled(),
+            autostart: backend.autostart(),
+            view,
+            automation: Automation::new(&cfg),
+            system: System::new(backend.driver_version(), backend.exe_path()),
+            lab: Lab::new(),
+            palette: Palette::default(),
+            cfg,
+            backend,
+            ctx,
+            events,
+            sender,
+            preview,
+            lab_open,
+            monitors: Vec::new(),
+            loaded: false,
+            checking: false,
+            checked_at: String::new(),
+            differences: Vec::new(),
+            jellyfin: Status {
+                connected: false,
+                text: "connecting…".into(),
+            },
+            applying: None,
+            queued: None,
+            applied_at: None,
+            apply_errors: Vec::new(),
+            apply_result: None,
+            notice: None,
+            brightness: None,
+            snapshot: None,
+            undo: None,
+            assign_error: None,
+            focus: None,
+            lab_stale: false,
+            close_confirmed: false,
+        };
+        app.refresh_displays();
+        app.refresh_log();
+        app.refresh_snapshot();
+        app
+    }
+
+    /// Runs `job` away from the window and wakes it with the result.
+    pub fn spawn(&self, job: impl FnOnce(&dyn Backend) -> Event + Send + 'static) {
+        let backend = Arc::clone(&self.backend);
+        let sender = self.sender.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let _ = sender.send(job(backend.as_ref()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Takes over what the configuration and the state say now.
+    pub fn sync(&mut self) {
+        self.cfg = self.backend.config();
+        self.config_problem = self.backend.config_problem();
+        self.active = self.backend.active_profile();
+        self.auto = self.backend.auto_enabled();
+    }
+
+    pub fn active_name(&self) -> &str {
+        self.active.as_ref().map_or("-", |p| p.name.as_str())
+    }
+
+    /// The displays that are part of the configuration.
+    pub fn known(&self) -> impl Iterator<Item = &MonitorSnap> {
+        self.monitors.iter().filter(|m| m.key.is_some())
+    }
+
+    pub fn held_by(&self) -> Option<&str> {
+        let (snapshot, _) = self.snapshot.as_ref()?;
+        snapshot.live.held_by.as_deref()
+    }
+
+    pub fn refresh_displays(&mut self) {
+        self.checking = true;
+        self.spawn(|backend| {
+            backend.reload_state();
+            Event::Displays {
+                monitors: backend.read_displays(),
+                differences: backend.differences(),
+                jellyfin: backend.jellyfin_status(),
+            }
+        });
+    }
+
+    /// "Check again": a new read, and old errors are gone.
+    pub fn check_again(&mut self) {
+        self.apply_errors.clear();
+        self.apply_result = None;
+        self.refresh_displays();
+        self.refresh_snapshot();
+    }
+
+    pub fn refresh_log(&mut self) {
+        self.system.log = self
+            .backend
+            .read_log()
+            .map(|log| model::log_tail(&log))
+            .unwrap_or_default();
+    }
+
+    pub fn refresh_snapshot(&mut self) {
+        self.spawn(|backend| {
+            backend.reload_config();
+            let (snapshot, tray) = read_snapshot(backend);
+            Event::Snapshot(Box::new(snapshot), tray)
+        });
+    }
+
+    /// Unsaved changes of the Color Lab would be lost by what comes next.
+    fn unsaved(&self) -> bool {
+        self.view == DashboardTab::Lab && self.lab.dirty
+    }
+
+    /// Asks before unsaved changes are lost; the view scrolls to the question.
+    pub fn ask(&mut self, pending: Pending) {
+        self.lab.pending = Some(pending);
+        self.lab.fresh_question = true;
+        self.ctx.request_repaint();
+    }
+
+    /// Switches the view; unsaved changes of the Color Lab are asked about first.
+    pub fn go(&mut self, view: DashboardTab) {
+        if view == self.view {
+            return;
+        }
+        if self.unsaved() {
+            self.ask(Pending::View(view));
+            return;
+        }
+        self.enter(view);
+    }
+
+    pub fn enter(&mut self, view: DashboardTab) {
+        let leaving_lab = self.view == DashboardTab::Lab && view != DashboardTab::Lab;
+        self.view = view;
+        if leaving_lab {
+            self.backend.notify("lab-end");
+            self.lab_open.store(false, Ordering::Relaxed);
+            self.lab.close();
+        }
+        match view {
+            DashboardTab::Lab => {
+                self.backend.notify("lab-start");
+                self.lab_open.store(true, Ordering::Relaxed);
+                self.sync_lab();
+            }
+            DashboardTab::Overview => self.refresh_displays(),
+            DashboardTab::Auto => self.refresh_snapshot(),
+            DashboardTab::Tools => self.refresh_log(),
+        }
+    }
+
+    /// A profile chosen by hand: the rail, the top bar or the palette.
+    pub fn choose_profile(&mut self, name: &str) {
+        if self.unsaved() {
+            self.ask(Pending::Profile(name.to_string()));
+            return;
+        }
+        if let Some(running) = &self.applying {
+            // The last choice wins; going back to the running one leaves nothing to follow.
+            self.queued = (running != name).then(|| name.to_string());
+            return;
+        }
+        if let Some(profile) = self.cfg.find_profile(name).cloned() {
+            self.lab.live_at = None;
+            self.apply(profile, false, true, "window");
+        }
+    }
+
+    /// `manual`: tell the tray first, so the automatic does not switch in between.
+    pub fn apply(&mut self, profile: ProfileDef, force: bool, manual: bool, reason: &'static str) {
+        if self.applying.is_some() {
+            return;
+        }
+        self.applying = Some(profile.name.clone());
+        self.applied_at = None;
+        self.apply_errors.clear();
+        self.apply_result = None;
+        self.spawn(move |backend| {
+            if manual {
+                backend.notify(&ipc::manual_choice(&profile.name));
+            }
+            let report = backend.apply(&profile, force, reason);
+            backend.notify("reload");
+            Event::Applied {
+                profile: profile.name,
+                report,
+            }
+        });
+    }
+
+    pub fn reapply_active(&mut self, reason: &'static str) {
+        if self.unsaved() {
+            self.ask(Pending::Reapply(reason));
+            return;
+        }
+        if let Some(profile) = self.backend.active_profile() {
+            self.apply(profile, true, false, reason);
+        }
+    }
+
+    pub fn set_auto(&mut self, on: bool) {
+        match self.backend.save_auto_enabled(on) {
+            Ok(()) => self.backend.notify("reload"),
+            Err(e) => self.report_problem(format!("Auto switch not changed: {e}")),
+        }
+        self.auto = self.backend.auto_enabled();
+        self.refresh_snapshot();
+    }
+
+    pub fn set_autostart(&mut self, on: bool) {
+        if let Err(e) = self.backend.set_autostart(on) {
+            self.report_problem(format!("Autostart not changed: {e}"));
+        }
+        self.autostart = self.backend.autostart();
+    }
+
+    pub fn report_problem(&mut self, words: String) {
+        self.notice = Some((words, Instant::now() + SHOWN_FOR));
+    }
+
+    /// Saves a change of the configuration and tells the tray; `Err` is the message to show.
+    pub fn save(&mut self, mut change: impl FnMut(&mut AppConfig)) -> Result<(), String> {
+        let saved = self
+            .backend
+            .change_config(&mut |cfg| {
+                change(cfg);
+                Ok(())
+            })
+            .map_err(|e| format!("Not saved: {e}"));
+        if saved.is_ok() {
+            self.backend.notify("reload");
+        }
+        self.sync();
+        saved
+    }
+
+    /// Changes assignments: through the tray, or in the file when none is running.
+    pub fn change_assignment(&mut self, change: AssignChange) {
+        self.assign_error = None;
+        self.undo = None;
+        self.spawn(move |backend| {
+            let saved = change
+                .actions
+                .iter()
+                .try_for_each(|action| run_assignment(backend, action));
+            Event::Assigned { change, saved }
+        });
+    }
+
+    fn receive(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Displays {
+                    monitors,
+                    differences,
+                    jellyfin,
+                } => {
+                    self.monitors = monitors;
+                    self.differences = differences;
+                    self.jellyfin = jellyfin;
+                    self.checking = false;
+                    self.checked_at = chrono::Local::now().format("%H:%M").to_string();
+                    self.sync();
+                    let first = !self.loaded;
+                    self.loaded = true;
+                    let stale = std::mem::take(&mut self.lab_stale);
+                    if self.view == DashboardTab::Lab {
+                        if first || self.lab_monitor().is_none() {
+                            self.sync_lab();
+                        } else if stale && !self.lab.dirty {
+                            self.show_device_status();
+                        }
+                    }
+                }
+                Event::Applied { profile, report } => self.applied(&profile, report),
+                Event::Lab(status) => self.lab.status = status,
+                Event::Scanned { ticket, scan } => self.scanned(ticket, scan),
+                Event::JellyfinTested(status) => {
+                    self.automation.message = status.text.clone();
+                    self.jellyfin = status;
+                    self.refresh_displays();
+                }
+                Event::Snapshot(snapshot, tray) => {
+                    self.snapshot = Some((*snapshot, tray));
+                    self.sync();
+                }
+                Event::Assigned { change, saved } => {
+                    match saved {
+                        Ok(()) => {
+                            self.undo = change.undo.map(|(text, actions)| UndoLine {
+                                place: change.place,
+                                text,
+                                actions,
+                                until: Instant::now() + SHOWN_FOR,
+                            });
+                        }
+                        Err(e) => {
+                            let words = format!("Could not save the assignment: {e}");
+                            self.assign_error = Some((words, change));
+                        }
+                    }
+                    self.sync();
+                    self.refresh_snapshot();
+                }
+            }
+        }
+    }
+
+    fn applied(&mut self, profile: &str, report: Report) {
+        self.applying = None;
+        self.applied_at = Some(self.ctx.input(|i| i.time));
+        if report.ok() {
+            let text = model::applied_sentence(profile, &report.lines);
+            self.apply_result = Some((text, Instant::now() + SHOWN_FOR));
+        } else {
+            self.apply_errors = report.lines;
+            if let Some(problem) = report.dither_problem {
+                if !self.apply_errors.iter().any(|l| l.contains(&problem)) {
+                    self.apply_errors.push(problem);
+                }
+            }
+            if self.view != DashboardTab::Overview {
+                let words = format!("{profile}: {}", self.apply_errors.join("  "));
+                self.report_problem(words);
+            }
+        }
+        self.sync();
+        self.refresh_displays();
+        self.refresh_snapshot();
+        if self.unsaved() {
+            // The profile was written over the preview: the edit goes to the display again.
+            self.show_live();
+        } else if self.view == DashboardTab::Lab {
+            self.sync_lab();
+            self.lab_stale = true;
+        }
+        if let Some(next) = self.queued.take() {
+            self.choose_profile(&next);
+        }
+    }
+
+    /// Timed work: debounced writes and lines that expire.
+    fn tick(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        let mut wait = |until: Instant| next = Some(next.map_or(until, |n| n.min(until)));
+
+        if let Some((_, _, due)) = self.brightness {
+            if now >= due {
+                if let Some((id, percent, _)) = self.brightness.take() {
+                    let backend = Arc::clone(&self.backend);
+                    thread::spawn(move || backend.set_brightness(&id, percent));
+                }
+            } else {
+                wait(due);
+            }
+        }
+        if let Some(due) = self.lab.live_at {
+            if now >= due {
+                self.lab.live_at = None;
+                self.show_live();
+            } else {
+                wait(due);
+            }
+        }
+        let mut expire = |until: Option<Instant>| match until {
+            Some(until) if now >= until => true,
+            Some(until) => {
+                wait(until);
+                false
+            }
+            None => false,
+        };
+        if expire(self.apply_result.as_ref().map(|r| r.1)) {
+            self.apply_result = None;
+        }
+        if expire(self.notice.as_ref().map(|n| n.1)) {
+            self.notice = None;
+        }
+        if expire(self.undo.as_ref().map(|u| u.until)) {
+            self.undo = None;
+        }
+        if expire(self.system.removed.as_ref().map(|r| r.until)) {
+            self.system.removed = None;
+        }
+        if expire(self.system.copied.map(|c| c.1)) {
+            self.system.copied = None;
+        }
+        if let Some(until) = next {
+            ctx.request_repaint_after(until.saturating_duration_since(now));
+        }
+    }
+
+    /// `true` while a text field has the keyboard.
+    pub fn typing(ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+    }
+
+    /// The shortcuts of SPEC section 10, taken before any widget sees the keys.
+    fn keys(&mut self, ctx: &egui::Context) {
+        let press =
+            |modifiers: Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+        if press(Modifiers::COMMAND, Key::K) {
+            self.toggle_palette();
+        }
+        if self.palette.open {
+            self.palette_keys(ctx);
+            return;
+        }
+        for (key, view) in [
+            (Key::Num1, DashboardTab::Overview),
+            (Key::Num2, DashboardTab::Lab),
+            (Key::Num3, DashboardTab::Auto),
+            (Key::Num4, DashboardTab::Tools),
+        ] {
+            if press(Modifiers::COMMAND, key) {
+                self.go(view);
+            }
+        }
+        if press(Modifiers::COMMAND, Key::W) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        if press(Modifiers::NONE, Key::F5) {
+            match self.view {
+                DashboardTab::Overview => self.check_again(),
+                DashboardTab::Tools => self.refresh_log(),
+                _ => {}
+            }
+        }
+        if self.view == DashboardTab::Lab {
+            self.lab_keys(ctx);
+        }
+    }
+
+    /// Unsaved changes also keep the window open until the user has answered.
+    fn guard_close(&mut self, ctx: &egui::Context) {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && self.unsaved() && !self.close_confirmed {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.ask(Pending::Close);
+        }
+    }
+
+    pub fn close_now(&mut self) {
+        self.close_confirmed = true;
+        self.ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// The banners every view shows.
+    fn banners(&mut self, ui: &mut egui::Ui) {
+        let t = Tokens::of(ui.ctx());
+        if let Some(problem) = self.config_problem.clone() {
+            widgets::panel(ui, |ui| {
+                widgets::notice(
+                    ui,
+                    icon::ERROR,
+                    t.danger,
+                    format!("Showing default settings. Changes cannot be saved. {problem}"),
+                );
+            });
+            ui.add_space(8.0);
+        }
+        if let Some((words, _)) = self.notice.clone() {
+            widgets::panel(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    widgets::glyph(ui, icon::ERROR, 16.0, t.danger);
+                    ui.vertical(|ui| {
+                        widgets::text(ui, words, theme::body(), t.text);
+                        if Btn::new("Dismiss").quiet().show(ui).clicked() {
+                            self.notice = None;
+                        }
+                    });
+                });
+            });
+            ui.add_space(8.0);
+        }
+    }
+
+    fn content(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        self.banners(ui);
+        match self.view {
+            DashboardTab::Overview => self.displays_view(ui),
+            DashboardTab::Lab => self.color_lab_view(ui),
+            DashboardTab::Auto => self.automation_view(ui),
+            DashboardTab::Tools => self.system_view(ui),
+        }
+    }
+
+    pub fn frame(&mut self, ctx: &egui::Context, scroll: Option<f32>) {
+        self.receive();
+        self.guard_close(ctx);
+        self.keys(ctx);
+        self.tick(ctx);
+
+        let t = Tokens::of(ctx);
+        let narrow = ctx.screen_rect().width() < NARROW;
+        if narrow {
+            self.top_bar(ctx);
+        } else {
+            self.rail(ctx);
+        }
+        let margin = if narrow {
+            egui::Margin::symmetric(16.0, 12.0)
+        } else {
+            egui::Margin {
+                left: 24.0,
+                right: 24.0,
+                top: 20.0,
+                bottom: 16.0,
+            }
+        };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(t.bg))
+            .show(ctx, |ui| {
+                let mut area = egui::ScrollArea::vertical()
+                    .id_salt(("view", self.view as u8))
+                    .auto_shrink([false, false]);
+                if let Some(offset) = scroll {
+                    area = area.vertical_scroll_offset(offset);
+                }
+                area.show(ui, |ui| {
+                    egui::Frame::none().inner_margin(margin).show(ui, |ui| {
+                        let width = ui.available_width().min(760.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 0.0),
+                            egui::Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(width);
+                                self.content(ui);
+                            },
+                        );
+                    });
+                });
+            });
+        self.palette_overlay(ctx);
+    }
+
+    /// Nothing is being read or applied, so a screenshot shows a finished window.
+    pub fn settled(&self) -> bool {
+        self.loaded && !self.checking && self.applying.is_none() && self.snapshot.is_some()
+    }
+}
+
+/// What the tray knows; without one, what the configuration says.
+fn read_snapshot(backend: &dyn Backend) -> (Snapshot, bool) {
+    let from_tray = backend
+        .ask_tray(ipc::SNAPSHOT)
+        .ok()
+        .and_then(|json| serde_json::from_str::<Snapshot>(&json).ok());
+    match from_tray {
+        Some(snapshot) => (snapshot, true),
+        None => {
+            let active = backend.active_profile().map(|p| p.name);
+            let snapshot = actions::snapshot(
+                &backend.config(),
+                active,
+                backend.auto_enabled(),
+                Live::default(),
+            );
+            (snapshot, false)
+        }
+    }
+}
+
+fn run_assignment(backend: &dyn Backend, action: &Action) -> Result<(), String> {
+    match backend.ask_tray(&action.command()) {
+        Ok(_) => {
+            backend.reload_config();
+            Ok(())
+        }
+        Err(e) if e == ipc::NOT_RUNNING => backend.change_config(&mut |cfg| match action {
+            Action::Assign { app, profile } => assign::assign(cfg, app, profile).map(|_| ()),
+            Action::Unassign { app } => assign::unassign(cfg, app).map(|_| ()),
+            Action::SetHold { app, on } => assign::set_hold(cfg, app, *on),
+            Action::Apply { .. } | Action::SetAuto { .. } => Err("This needs the tray app.".into()),
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{pos2, vec2, Galley, RawInput, Rect, Shape, Theme};
+
+    use super::*;
+    use crate::config::{PROFILE_DESKTOP, PROFILE_HDR, PROFILE_VIVID};
+    use crate::ui::demo::{DemoBackend, SCENES};
+    use crate::ui::learn::Step;
+    use crate::ui::palette::Run;
+
+    const VIEWS: [DashboardTab; 4] = [
+        DashboardTab::Overview,
+        DashboardTab::Lab,
+        DashboardTab::Auto,
+        DashboardTab::Tools,
+    ];
+
+    fn window(scene: &str, view: DashboardTab) -> App {
+        window_on(Arc::new(DemoBackend::new(scene)), view)
+    }
+
+    fn window_on(backend: Arc<DemoBackend>, view: DashboardTab) -> App {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, Some(Theme::Dark));
+        let mut app = App::new(backend, ctx, view, Arc::new(AtomicBool::new(false)));
+        wait(&mut app, App::settled);
+        app
+    }
+
+    /// Takes the results of the background work until `done`.
+    fn wait(app: &mut App, done: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        loop {
+            app.receive();
+            if done(app) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "never finished");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn open_in_color_lab_takes_the_display_that_was_asked_for() {
+        let mut app = window("diff", DashboardTab::Overview);
+        app.open_in_lab("demo-b");
+        assert_eq!(app.view, DashboardTab::Lab);
+        assert_eq!(app.lab_monitor().unwrap().name, "Demo TV 55");
+        // The order of the displays may change between two reads.
+        app.monitors.reverse();
+        assert_eq!(app.lab_monitor().unwrap().name, "Demo TV 55");
+        app.enter(DashboardTab::Overview);
+        app.open_in_lab("demo-a");
+        assert_eq!(app.lab_monitor().unwrap().name, "Demo Panel 27");
+    }
+
+    /// Moves a slider, as a person would.
+    fn edit(app: &mut App) {
+        app.lab.work.adjust.saturation = 1.3;
+        app.changed();
+    }
+
+    fn kept(app: &App) -> bool {
+        app.lab.dirty && app.lab.work.adjust.saturation == 1.3
+    }
+
+    #[test]
+    fn unsaved_color_changes_are_asked_about_before_anything_applies() {
+        for (run, reason) in [
+            (Run::Reapply, "window"),
+            (Run::FixDifferences, "window fix"),
+        ] {
+            let mut app = window("diff", DashboardTab::Lab);
+            edit(&mut app);
+            let ctx = app.ctx.clone();
+            app.run(&ctx, run);
+            assert_eq!(app.lab.pending, Some(Pending::Reapply(reason)));
+            assert!(app.applying.is_none() && app.view == DashboardTab::Lab);
+            assert!(kept(&app));
+            app.discard();
+            assert!(app.applying.is_some());
+            assert_eq!(app.view, DashboardTab::Overview);
+        }
+        let mut app = window("diff", DashboardTab::Lab);
+        edit(&mut app);
+        app.reapply_active("System");
+        app.choose_profile(PROFILE_DESKTOP);
+        app.sync_lab();
+        assert!(app.applying.is_none() && kept(&app));
+        assert_eq!(
+            app.lab.pending,
+            Some(Pending::Profile(PROFILE_DESKTOP.into()))
+        );
+    }
+
+    #[test]
+    fn an_apply_that_ends_while_sliders_move_keeps_the_changes() {
+        let demo = Arc::new(DemoBackend::new("default"));
+        let mut app = window_on(Arc::clone(&demo), DashboardTab::Lab);
+        app.choose_profile(PROFILE_DESKTOP);
+        assert!(app.applying.is_some());
+        edit(&mut app);
+        app.lab.live_at = None;
+        demo.touched.lock().unwrap().clear();
+        wait(&mut app, |a| a.applying.is_none() && !a.checking);
+        assert!(kept(&app));
+        // The profile just written is on the display; the edit goes there again.
+        wait(&mut app, |_| touched(&demo, "preview", "demo-a"));
+    }
+
+    fn touched(demo: &DemoBackend, what: &str, id: &str) -> bool {
+        let list = demo.touched.lock().unwrap();
+        list.iter().any(|(w, i)| *w == what && i == id)
+    }
+
+    #[test]
+    fn two_equal_monitors_are_told_apart_by_their_device() {
+        let demo = Arc::new(DemoBackend::new("default"));
+        let mut app = window_on(Arc::clone(&demo), DashboardTab::Overview);
+        app.monitors[1].key = app.monitors[0].key.clone();
+        app.monitors[1].name = app.monitors[0].name.clone();
+        let second = app.monitors[1].id.clone();
+
+        app.open_in_lab(&second);
+        assert_eq!(app.lab_monitor().unwrap().id, second);
+        // The test pattern of the Color Lab goes to the screen of the chosen display.
+        assert_eq!(
+            app.lab_monitor().unwrap().gdi_name,
+            app.monitors[1].gdi_name
+        );
+        app.show_live();
+        wait(&mut app, |_| touched(&demo, "preview", &second));
+        assert!(!touched(&demo, "preview", &app.monitors[0].id));
+        let first = app.monitors[0].id.clone();
+        app.select_lab_display(&first);
+        app.select_lab_display(&second);
+        assert_eq!(app.lab_monitor().unwrap().id, second);
+
+        app.enter(DashboardTab::Tools);
+        draw(&mut app, 980.0);
+        app.choose_learn_display(&second);
+        draw(&mut app, 980.0);
+        app.system.learn.before = "Standard".into();
+        app.start_scan(1);
+        wait(&mut app, |a| a.system.learn.step == Step::WaitChange);
+        assert!(touched(&demo, "scan", &second));
+        assert!(!touched(&demo, "scan", &first));
+
+        assert_ne!(
+            model::display_label(&app.monitors, &app.monitors[0]),
+            model::display_label(&app.monitors, &app.monitors[1])
+        );
+    }
+
+    #[test]
+    fn a_profile_chosen_while_another_is_applied_follows_it() {
+        let mut app = window("default", DashboardTab::Overview);
+        app.choose_profile(PROFILE_DESKTOP);
+        app.choose_profile(PROFILE_HDR);
+        assert_eq!(app.queued.as_deref(), Some(PROFILE_HDR));
+        wait(&mut app, |a| a.applying.is_none() && a.queued.is_none());
+        assert_eq!(app.active_name(), PROFILE_HDR);
+        // Back to the one being applied: nothing is left to follow.
+        app.choose_profile(PROFILE_DESKTOP);
+        app.choose_profile(PROFILE_VIVID);
+        app.choose_profile(PROFILE_DESKTOP);
+        assert_eq!(app.queued, None);
+        wait(&mut app, |a| a.applying.is_none());
+        assert_eq!(app.active_name(), PROFILE_DESKTOP);
+    }
+
+    #[test]
+    fn the_color_lab_names_the_gpu_color_of_the_profile_just_applied() {
+        let mut app = window("default", DashboardTab::Lab);
+        let before = app.lab.status.shown(false);
+        app.choose_profile(PROFILE_DESKTOP);
+        wait(&mut app, |a| a.applying.is_none() && !a.checking);
+        let shown = app.lab.status.shown(false);
+        let monitor = app.lab_monitor().unwrap();
+        assert_eq!(shown, format!("{}: {}", monitor.name, monitor.gpu));
+        assert_ne!(shown, before);
+    }
+
+    #[test]
+    fn a_learn_scan_ends_with_a_saved_signature_only_if_it_was_saved() {
+        let mut app = window("default", DashboardTab::Tools);
+        draw(&mut app, 980.0);
+        app.system.learn.before = "Standard".into();
+        app.start_scan(1);
+        wait(&mut app, |a| a.system.learn.step == Step::WaitChange);
+        app.system.learn.after = "Movie".into();
+        app.start_scan(2);
+        wait(&mut app, |a| a.system.learn.step == Step::WaitReturn);
+        app.start_scan(3);
+        wait(&mut app, |a| a.system.learn.step == Step::Found);
+
+        app.system.learn.after = "standard".into();
+        app.save_detection();
+        assert!(matches!(app.system.learn.step, Step::SaveFailed(_)));
+
+        app.system.learn.after = "Movie".into();
+        app.save_detection();
+        assert_eq!(app.system.learn.step, Step::Saved);
+        let modes: Vec<&str> = app.cfg.monitors[0]
+            .mode_signatures
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(modes, ["Standard", "Movie"]);
+    }
+
+    #[test]
+    fn an_assignment_works_with_and_without_the_tray_and_can_be_undone() {
+        for scene in ["default", "no-tray"] {
+            let mut app = window(scene, DashboardTab::Auto);
+            let change = crate::ui::automation::assign_change(
+                &app.cfg,
+                "viewer.exe",
+                PROFILE_VIVID,
+                Place::LastApp,
+            );
+            app.change_assignment(change);
+            wait(&mut app, |a| a.undo.is_some());
+            assert!(assign::assigned_rule(&app.cfg, "viewer.exe").is_some());
+            let undo = app.undo.take().unwrap();
+            app.change_assignment(AssignChange {
+                actions: undo.actions,
+                undo: None,
+                place: undo.place,
+            });
+            wait(&mut app, |a| {
+                assign::assigned_rule(&a.cfg, "viewer.exe").is_none()
+            });
+            assert!(app.assign_error.is_none(), "{scene}");
+        }
+    }
+
+    /// One frame without a window.
+    fn draw(app: &mut App, width: f32) {
+        frame(app, vec2(width, 720.0), None);
+    }
+
+    /// One frame and the texts that can be seen in it.
+    fn frame(app: &mut App, size: egui::Vec2, scroll: Option<f32>) -> Vec<Arc<Galley>> {
+        fn texts(shape: &Shape, clip: Rect, into: &mut Vec<Arc<Galley>>) {
+            match shape {
+                Shape::Vec(list) => list.iter().for_each(|s| texts(s, clip, into)),
+                Shape::Text(text) if clip.intersects(shape.visual_bounding_rect()) => {
+                    into.push(text.galley.clone());
+                }
+                _ => {}
+            }
+        }
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            ..Default::default()
+        };
+        let ctx = app.ctx.clone();
+        let output = ctx.run(input, |ctx| app.frame(ctx, scroll));
+        let mut seen = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, clipped.clip_rect, &mut seen);
+        }
+        seen
+    }
+
+    fn find<'a>(seen: &'a [Arc<Galley>], words: &str) -> Option<&'a Arc<Galley>> {
+        seen.iter().find(|g| g.text().contains(words))
+    }
+
+    #[test]
+    fn the_discard_question_is_seen_from_the_bottom_of_the_color_lab() {
+        let mut app = window("default", DashboardTab::Lab);
+        let size = vec2(520.0, 480.0);
+        frame(&mut app, size, None);
+        frame(&mut app, size, Some(5000.0));
+        let bottom = frame(&mut app, size, None);
+        assert!(find(&bottom, "Use in profiles").is_some());
+        assert!(find(&bottom, "Reset to sRGB").is_none());
+        edit(&mut app);
+        app.choose_profile(PROFILE_DESKTOP);
+        let seen = (0..90).map(|_| frame(&mut app, size, None)).last().unwrap();
+        assert!(find(&seen, "Discard unsaved changes").is_some());
+        // Scrolled away and asked again: it comes back.
+        frame(&mut app, size, Some(5000.0));
+        app.choose_profile(PROFILE_VIVID);
+        let seen = (0..90).map(|_| frame(&mut app, size, None)).last().unwrap();
+        assert!(find(&seen, "Discard unsaved changes").is_some());
+    }
+
+    #[test]
+    fn long_names_stay_readable() {
+        let mut app = window("default", DashboardTab::Overview);
+        let long = "Demo Panel with a very long marketing name 27 inch Ultra Wide Edition";
+        app.monitors[0].name = long.into();
+        for width in [980.0, 520.0] {
+            frame(&mut app, vec2(width, 720.0), None);
+            let seen = frame(&mut app, vec2(width, 720.0), None);
+            let name = find(&seen, "Demo Panel with").unwrap();
+            assert!(name.elided, "{width}");
+            assert!(find(&seen, "10-bit").is_some(), "{width}");
+        }
+        // A profile name that does not fit one line of the rail takes two.
+        let seen = frame(&mut app, vec2(980.0, 720.0), None);
+        let profile = find(&seen, PROFILE_HDR).unwrap();
+        assert!(!profile.elided);
+        assert_eq!(profile.rows.len(), 2);
+    }
+
+    #[test]
+    fn every_view_draws_in_every_scene_wide_narrow_and_with_the_palette() {
+        for scene in SCENES {
+            for theme in [Theme::Light, Theme::Dark] {
+                for view in VIEWS {
+                    let mut app = window(scene, view);
+                    theme::install(&app.ctx, Some(theme));
+                    for width in [980.0, 520.0] {
+                        draw(&mut app, width);
+                        draw(&mut app, width);
+                    }
+                    app.toggle_palette();
+                    draw(&mut app, 520.0);
+                    draw(&mut app, 520.0);
+                    assert_eq!(app.view, view, "{scene}");
+                }
+            }
+        }
+    }
+}

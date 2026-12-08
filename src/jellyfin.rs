@@ -1,0 +1,488 @@
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::Value;
+use windows::core::PCWSTR;
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+};
+
+use crate::config::JellyfinConfig;
+use crate::dpapi;
+
+const MAX_CACHE_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone)]
+pub struct Playing {
+    pub title: String,
+    pub range: String,
+    pub hdr: bool,
+    pub client: String,
+}
+
+/// Stands for what is playing where the title must not go.
+pub const PLAYBACK: &str = "Jellyfin playback";
+
+/// Connection state as data; `text` is only for people.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status {
+    pub connected: bool,
+    pub text: String,
+}
+
+impl Status {
+    fn offline(text: impl Into<String>) -> Self {
+        Self {
+            connected: false,
+            text: text.into(),
+        }
+    }
+
+    fn online(text: impl Into<String>) -> Self {
+        Self {
+            connected: true,
+            text: text.into(),
+        }
+    }
+
+    /// One reply for the named pipe: the flag, a tab, the text.
+    pub fn to_wire(&self) -> String {
+        format!("{}\t{}", u8::from(self.connected), self.text)
+    }
+
+    pub fn from_wire(reply: &str) -> Option<Self> {
+        match reply.split_once('\t')? {
+            ("1", text) => Some(Self::online(text)),
+            ("0", text) => Some(Self::offline(text)),
+            _ => None,
+        }
+    }
+}
+
+struct SharedState {
+    current: Option<Playing>,
+    status: Status,
+}
+
+pub struct JellyfinWatch {
+    get_cfg: Arc<dyn Fn() -> JellyfinConfig + Send + Sync>,
+    shared: Arc<Mutex<SharedState>>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    running: AtomicBool,
+    local_ips: HashSet<String>,
+    range_cache: Mutex<HashMap<String, (String, bool)>>,
+}
+
+impl JellyfinWatch {
+    pub fn new<F>(get_cfg: F) -> Arc<Self>
+    where
+        F: Fn() -> JellyfinConfig + Send + Sync + 'static,
+    {
+        let mut local_ips = HashSet::new();
+        local_ips.insert("127.0.0.1".to_string());
+        local_ips.insert("::1".to_string());
+        local_ips.insert("localhost".to_string());
+        if let Ok(name) = std::env::var("COMPUTERNAME") {
+            if let Ok(iter) = std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), 0)) {
+                for sa in iter {
+                    local_ips.insert(normalize_ip(&sa.ip().to_string()));
+                }
+            }
+        }
+
+        Arc::new(Self {
+            get_cfg: Arc::new(get_cfg),
+            shared: Arc::new(Mutex::new(SharedState {
+                current: None,
+                status: Status::offline("not set up"),
+            })),
+            stop: Arc::new((Mutex::new(false), Condvar::new())),
+            running: AtomicBool::new(false),
+            local_ips,
+            range_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn start(self: &Arc<Self>) {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = Arc::clone(self);
+        thread::Builder::new()
+            .name("jellyfin-watch".into())
+            .spawn(move || {
+                let (lock, cvar) = &*me.stop;
+                loop {
+                    let _ = me.poll_once();
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(guard, Duration::from_secs(4))
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                }
+            })
+            .ok();
+    }
+
+    pub fn shutdown(&self) {
+        let (lock, cvar) = &*self.stop;
+        if let Ok(mut stop) = lock.lock() {
+            *stop = true;
+            cvar.notify_all();
+        }
+    }
+
+    pub fn current(&self) -> Option<Playing> {
+        self.shared.lock().ok()?.current.clone()
+    }
+
+    pub fn status(&self) -> Status {
+        self.shared
+            .lock()
+            .map(|s| s.status.clone())
+            .unwrap_or_else(|_| Status::offline("unknown"))
+    }
+
+    /// The Jellyfin line of the status report for those who may not learn what is playing.
+    pub fn neutral_line(&self) -> String {
+        match self.shared.lock() {
+            Ok(s) if s.current.is_some() => PLAYBACK.into(),
+            Ok(s) => format!("Jellyfin: {}", s.status.text),
+            Err(_) => "Jellyfin: unknown".into(),
+        }
+    }
+
+    pub fn poll_once(&self) -> Status {
+        match self.poll_inner() {
+            Ok(()) => self.status(),
+            Err(e) => {
+                if let Ok(mut s) = self.shared.lock() {
+                    s.current = None;
+                    s.status = Status::offline(format!("Error: {e}"));
+                }
+                self.status()
+            }
+        }
+    }
+
+    fn poll_inner(&self) -> Result<(), String> {
+        let cfg = (self.get_cfg)();
+        let key = cfg
+            .api_key_protected
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(dpapi::unprotect);
+
+        let Some(key) = key else {
+            if let Ok(mut s) = self.shared.lock() {
+                s.current = None;
+                s.status = Status::offline("no API key entered");
+            }
+            return Ok(());
+        };
+
+        let body = http_get(&cfg.url, "/Sessions?activeWithinSeconds=120", &key)?;
+        let sessions: Value =
+            serde_json::from_str(&body).map_err(|e| format!("invalid JSON response: {e}"))?;
+
+        let mut found: Option<Playing> = None;
+        if let Some(arr) = sessions.as_array() {
+            for s in arr {
+                let Some(item) = s.get("NowPlayingItem").filter(|v| v.is_object()) else {
+                    continue;
+                };
+                if let Some(mt) = item.get("MediaType").and_then(|v| v.as_str()) {
+                    if mt != "Video" {
+                        continue;
+                    }
+                }
+                let ep = s
+                    .get("RemoteEndPoint")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !self.is_local(ep) {
+                    continue;
+                }
+
+                let id = item.get("Id").and_then(|v| v.as_str());
+                let (range, hdr) = self.video_range(&cfg, &key, item, id)?;
+                let item_name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("");
+                let title = match item.get("SeriesName").and_then(|v| v.as_str()) {
+                    Some(series) => format!("{series} – {item_name}"),
+                    None => item_name.to_string(),
+                };
+                let client = s
+                    .get("Client")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                found = Some(Playing {
+                    title,
+                    range,
+                    hdr,
+                    client,
+                });
+                if hdr {
+                    break;
+                }
+            }
+        }
+
+        if let Ok(mut s) = self.shared.lock() {
+            s.status = Status::online(match &found {
+                None => "connected, nothing playing on this PC".to_string(),
+                Some(p) => format!("playing: {} ({}) in {}", p.title, p.range, p.client),
+            });
+            s.current = found;
+        }
+        Ok(())
+    }
+
+    fn is_local(&self, endpoint: &str) -> bool {
+        let ip = normalize_ip(endpoint);
+        self.local_ips.contains(&ip) || ip == "127.0.0.1" || ip == "::1"
+    }
+
+    fn video_range(
+        &self,
+        cfg: &JellyfinConfig,
+        key: &str,
+        item: &Value,
+        id: Option<&str>,
+    ) -> Result<(String, bool), String> {
+        if let Some(item_id) = id {
+            if let Ok(cache) = self.range_cache.lock() {
+                if let Some(hit) = cache.get(item_id) {
+                    return Ok(hit.clone());
+                }
+            }
+        }
+
+        let extra_doc: Option<Value>;
+        let streams = if let Some(arr) = item.get("MediaStreams").and_then(|v| v.as_array()) {
+            Some(arr)
+        } else if let Some(item_id) = id {
+            let body = http_get(
+                &cfg.url,
+                &format!("/Items?ids={item_id}&fields=MediaStreams&enableImages=false"),
+                key,
+            )?;
+            extra_doc = serde_json::from_str(&body).ok();
+            extra_doc
+                .as_ref()
+                .and_then(|v| v.get("Items"))
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|x| x.get("MediaStreams"))
+                .and_then(|v| v.as_array())
+        } else {
+            None
+        };
+
+        let mut result = ("unknown".to_string(), false);
+        if let Some(arr) = streams {
+            for st in arr {
+                if st.get("Type").and_then(|v| v.as_str()) != Some("Video") {
+                    continue;
+                }
+                let kind = st
+                    .get("VideoRangeType")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| st.get("VideoRange").and_then(|v| v.as_str()))
+                    .unwrap_or("SDR");
+                let is_hdr = !kind.to_ascii_uppercase().starts_with("SDR") && kind != "Unknown";
+                result = (kind.to_string(), is_hdr);
+                break;
+            }
+        }
+
+        if let Some(item_id) = id {
+            if let Ok(mut cache) = self.range_cache.lock() {
+                if cache.len() >= MAX_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(item_id.to_string(), result.clone());
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn normalize_ip(endpoint: &str) -> String {
+    if let Ok(ip) = endpoint.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(|v4| v4.to_string())
+                .unwrap_or_else(|| v6.to_string()),
+            IpAddr::V4(v4) => v4.to_string(),
+        }
+    } else {
+        endpoint.to_ascii_lowercase()
+    }
+}
+
+struct WinHttpHandle(*mut std::ffi::c_void);
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Native WinHTTP GET request (zero async/TLS crate bloat, 3 s timeout, HTTP & HTTPS).
+fn http_get(base_url: &str, path: &str, api_key: &str) -> Result<String, String> {
+    let full = format!("{}{}", base_url.trim_end_matches('/'), path);
+    let url_w: Vec<u16> = full.encode_utf16().chain(Some(0)).collect();
+
+    let mut host_buf = [0u16; 256];
+    let mut path_buf = [0u16; 1024];
+    let mut comps = URL_COMPONENTS {
+        dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
+        lpszHostName: windows::core::PWSTR(host_buf.as_mut_ptr()),
+        dwHostNameLength: host_buf.len() as u32,
+        lpszUrlPath: windows::core::PWSTR(path_buf.as_mut_ptr()),
+        dwUrlPathLength: path_buf.len() as u32,
+        ..Default::default()
+    };
+
+    unsafe {
+        WinHttpCrackUrl(&url_w[..url_w.len() - 1], 0, &mut comps)
+            .map_err(|e| format!("Invalid URL: {e}"))?;
+
+        let ua: Vec<u16> = "Colorway/1.0\0".encode_utf16().collect();
+        let h_session = WinHttpHandle(WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if h_session.0.is_null() {
+            return Err("WinHttpOpen failed".into());
+        }
+        let _ = WinHttpSetTimeouts(h_session.0, 2000, 2000, 3000, 3000);
+
+        let h_connect = WinHttpHandle(WinHttpConnect(
+            h_session.0,
+            PCWSTR(host_buf.as_ptr()),
+            comps.nPort,
+            0,
+        ));
+        if h_connect.0.is_null() {
+            return Err("could not connect to the server".into());
+        }
+
+        let verb: Vec<u16> = "GET\0".encode_utf16().collect();
+        // INTERNET_SCHEME_HTTPS = 2
+        let flags = if comps.nScheme.0 == 2 {
+            WINHTTP_FLAG_SECURE
+        } else {
+            windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
+        let h_req = WinHttpHandle(WinHttpOpenRequest(
+            h_connect.0,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(path_buf.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        ));
+        if h_req.0.is_null() {
+            return Err("WinHttpOpenRequest failed".into());
+        }
+
+        let auth = format!("Authorization: MediaBrowser Token=\"{api_key}\"\r\n");
+        let auth_w: Vec<u16> = auth.encode_utf16().collect();
+        WinHttpSendRequest(h_req.0, Some(&auth_w), None, 0, 0, 0)
+            .map_err(|e| format!("server not reachable ({e})"))?;
+        WinHttpReceiveResponse(h_req.0, std::ptr::null_mut())
+            .map_err(|e| format!("no response ({e})"))?;
+
+        let mut status_code: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(
+            h_req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut _),
+            &mut status_len,
+            std::ptr::null_mut(),
+        );
+        if status_code == 401 {
+            return Err("key rejected (401)".into());
+        }
+        if !(200..300).contains(&status_code) {
+            return Err(format!("HTTP {status_code}"));
+        }
+
+        let mut body = Vec::new();
+        loop {
+            let mut avail = 0u32;
+            if WinHttpQueryDataAvailable(h_req.0, &mut avail).is_err() || avail == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; avail as usize];
+            let mut read = 0u32;
+            if WinHttpReadData(h_req.0, chunk.as_mut_ptr() as *mut _, avail, &mut read).is_err()
+                || read == 0
+            {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read as usize]);
+        }
+
+        String::from_utf8(body).map_err(|_| "invalid UTF-8 response".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_connection_state_survives_the_pipe() {
+        for connected in [true, false] {
+            let status = Status {
+                connected,
+                text: "playing: A	B (HDR10) in C".into(),
+            };
+            assert_eq!(Status::from_wire(&status.to_wire()), Some(status));
+        }
+        // What the pipe answers when it does not know the command.
+        assert_eq!(Status::from_wire("unknown"), None);
+    }
+
+    #[test]
+    fn the_neutral_status_line_names_no_title() {
+        let watch = JellyfinWatch::new(JellyfinConfig::default);
+        assert_eq!(watch.neutral_line(), "Jellyfin: not set up");
+        {
+            let mut shared = watch.shared.lock().unwrap();
+            shared.status = Status::online("playing: Secret (SDR) in Client");
+            shared.current = Some(Playing {
+                title: "Secret".into(),
+                range: "SDR".into(),
+                hdr: false,
+                client: "Client".into(),
+            });
+        }
+        assert_eq!(watch.neutral_line(), "Jellyfin playback");
+    }
+}

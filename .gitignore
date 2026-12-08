@@ -1,0 +1,19 @@
+# Build output
+/target
+*.exe
+*.pdb
+
+# Files the app writes next to its executable
+config.json
+config.*.json
+state.json
+log.txt
+log.old.txt
+*.log
+lern-scans.txt
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key

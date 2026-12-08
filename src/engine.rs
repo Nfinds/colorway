@@ -1,0 +1,1250 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+
+use crate::color_math::{build_matrix, ColorAdjust, Mat3};
+use crate::config::{
+    log_msg, AppConfig, AppPaths, AppState, ColorPreset, MonitorDef, MonitorSettings, ProfileDef,
+};
+use crate::display::{nvidia_driver_version, parse_hex_u8, Display};
+use crate::nvapi;
+
+struct BackoffState {
+    consecutive_errors: u32,
+    next_retry: Instant,
+    last_error_msg: String,
+}
+
+#[derive(Default)]
+struct ColorTracker {
+    last_applied: HashMap<u32, ColorAdjust>,
+    watch_backoff: HashMap<u32, BackoffState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GpuAction {
+    Keep,
+    Write,
+    /// Switch the GPU colour off first, so that a loaded gamma ramp cannot stay.
+    ResetThenWrite,
+    Disable,
+}
+
+/// What a profile does to a monitor's GPU colour; `wanted` is None for "Off". `loaded` is
+/// what any process of this program loaded last, `written` what this process wrote.
+fn gpu_action(
+    wanted: Option<&ColorAdjust>,
+    matrix_matches: bool,
+    loaded: Option<&ColorAdjust>,
+    written: Option<&ColorAdjust>,
+    force: bool,
+) -> GpuAction {
+    let Some(wanted) = wanted else {
+        // Only take back our own colour, not one that another tool has set.
+        return match loaded {
+            Some(_) => GpuAction::Disable,
+            None => GpuAction::Keep,
+        };
+    };
+    if !wanted.needs_lut() {
+        if loaded.is_some_and(ColorAdjust::needs_lut) {
+            GpuAction::ResetThenWrite
+        } else if matrix_matches {
+            GpuAction::Keep
+        } else {
+            GpuAction::Write
+        }
+    } else if !matrix_matches || force || written != Some(wanted) || loaded != Some(wanted) {
+        GpuAction::Write
+    } else {
+        GpuAction::Keep
+    }
+}
+
+fn write_gpu_color(
+    id: u32,
+    matrix: &Mat3,
+    adjust: &ColorAdjust,
+    action: GpuAction,
+) -> Result<(), (i32, String)> {
+    if action == GpuAction::ResetThenWrite {
+        nvapi::disable(id)?;
+    }
+    nvapi::apply(id, matrix, Some(adjust))
+}
+
+/// What applying did and whether a step failed. The lines are for people only.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub lines: Vec<String>,
+    /// A step other than dithering failed.
+    pub failed: bool,
+    /// Set apart from `failed`: without dithering the colour is on the screen all the same.
+    pub dither_problem: Option<String>,
+}
+
+impl Report {
+    pub fn ok(&self) -> bool {
+        !self.failed && self.dither_problem.is_none()
+    }
+
+    fn dithering_failed(&mut self, line: String) {
+        self.lines.push(line.clone());
+        self.dither_problem = Some(line);
+    }
+
+    fn done(&mut self, line: String) {
+        self.lines.push(line);
+    }
+
+    fn fail(&mut self, line: String) {
+        self.lines.push(line);
+        self.failed = true;
+    }
+
+    /// A Windows display switch: `rc` 0 means it worked.
+    fn switched(&mut self, rc: i32, line: String) {
+        self.lines.push(line);
+        self.failed |= rc != 0;
+    }
+
+    /// A write whose error is appended to its line.
+    fn written(&mut self, line: String, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.done(line),
+            Err(e) => self.fail(format!("{line} ({e})")),
+        }
+    }
+
+    fn add(&mut self, other: Report) {
+        self.lines.extend(other.lines);
+        self.failed |= other.failed;
+        self.dither_problem = self.dither_problem.take().or(other.dither_problem);
+    }
+}
+
+/// What the driver says about a display's GPU colour.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GpuColor {
+    Unreadable(String),
+    Off,
+    Preset(String),
+    Custom,
+}
+
+impl std::fmt::Display for GpuColor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(e) => write!(f, "not readable: {e}"),
+            Self::Off => write!(f, "off"),
+            Self::Preset(name) => write!(f, "on, preset \"{name}\""),
+            Self::Custom => write!(f, "on (custom matrix)"),
+        }
+    }
+}
+
+fn monitor_key(d: &Display) -> &str {
+    d.def.as_ref().map_or(&d.gdi_name, |def| &def.key)
+}
+
+pub struct Engine {
+    pub paths: AppPaths,
+    pub config: RwLock<AppConfig>,
+    pub state: RwLock<AppState>,
+    pub lab_active: AtomicBool,
+    color_lock: Mutex<ColorTracker>,
+    /// Set while `config` did not come from config.json: why the file could not be used.
+    config_problem: Mutex<Option<String>>,
+}
+
+impl Engine {
+    pub fn new(paths: AppPaths) -> Self {
+        let discovered = Display::discover_monitor_defs();
+        let loaded = paths.load_config(discovered.clone());
+        Self::from_loaded(paths, loaded, discovered)
+    }
+
+    /// Defaults stand in for a config.json that cannot be used; they are never saved.
+    fn from_loaded(
+        paths: AppPaths,
+        loaded: Result<AppConfig, String>,
+        discovered: Vec<MonitorDef>,
+    ) -> Self {
+        let (cfg, problem) = match loaded {
+            Ok(cfg) => (cfg, None),
+            Err(e) => {
+                log_msg(&e);
+                (AppConfig::default_with_monitors(discovered), Some(e))
+            }
+        };
+        let st = paths.load_state();
+        Self {
+            paths,
+            config: RwLock::new(cfg),
+            state: RwLock::new(st),
+            lab_active: AtomicBool::new(false),
+            color_lock: Mutex::new(ColorTracker::default()),
+            config_problem: Mutex::new(problem),
+        }
+    }
+
+    /// An engine on a given configuration, without looking at monitors.
+    #[cfg(test)]
+    pub(crate) fn for_test(paths: AppPaths, cfg: AppConfig) -> Self {
+        Self::from_loaded(paths, Ok(cfg), Vec::new())
+    }
+
+    pub fn config_problem(&self) -> Option<String> {
+        self.config_problem.lock().ok().and_then(|p| p.clone())
+    }
+
+    /// An unusable config.json leaves the last configuration that worked in place.
+    pub fn reload_config(&self) {
+        let discovered = Display::discover_monitor_defs();
+        let problem = match self.paths.load_config(discovered) {
+            Ok(cfg) => {
+                if let Ok(mut w) = self.config.write() {
+                    *w = cfg;
+                }
+                None
+            }
+            Err(e) => {
+                log_msg(&e);
+                Some(e)
+            }
+        };
+        if let Ok(mut p) = self.config_problem.lock() {
+            *p = problem;
+        }
+        if let Ok(mut t) = self.color_lock.lock() {
+            t.watch_backoff.clear();
+        }
+    }
+
+    pub fn reload_state(&self) {
+        let st = self.paths.load_state();
+        if let Ok(mut w) = self.state.write() {
+            *w = st;
+        }
+    }
+
+    /// Changes the configuration and saves it. If it cannot be saved, nothing changes.
+    #[cfg(test)]
+    pub fn change_config(&self, change: impl FnOnce(&mut AppConfig)) -> Result<(), String> {
+        self.try_change_config(|cfg| {
+            change(cfg);
+            Ok(())
+        })
+    }
+
+    /// `change_config` for a change that can refuse; then nothing is saved. Daemon and
+    /// window both save, so the change goes on top of what is in the file now.
+    pub fn try_change_config<T>(
+        &self,
+        change: impl FnOnce(&mut AppConfig) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let saved = (|| {
+            if self.config_problem().is_some() {
+                return Err("config.json could not be loaded.".to_string());
+            }
+            let mut cfg = self.config.write().map_err(|_| "config lock poisoned")?;
+            let mut next = match self.paths.current_config()? {
+                Some(file) => file,
+                None => cfg.clone(),
+            };
+            let result = change(&mut next)?;
+            self.paths.save_config(&next)?;
+            *cfg = next;
+            Ok(result)
+        })();
+        if let Err(e) = &saved {
+            log_msg(&format!("Not saved: {e}"));
+        }
+        saved
+    }
+
+    pub fn auto_enabled(&self) -> bool {
+        let Ok(cfg) = self.config.read() else {
+            return false;
+        };
+        self.state
+            .read()
+            .map(|s| s.auto_enabled(&cfg))
+            .unwrap_or(false)
+    }
+
+    /// `Err` means state.json was not written: the switch then holds in this process only.
+    pub fn set_auto_enabled(&self, on: bool) -> Result<(), String> {
+        self.update_state(|s| s.set_auto_enabled(on))
+    }
+
+    /// For the dashboard, which does not run the automatic itself: an unsaved switch would
+    /// show something the tray does not do, so it is taken back.
+    pub fn save_auto_enabled(&self, on: bool) -> Result<(), String> {
+        let before = self.state.read().map(|s| s.clone());
+        let saved = self.set_auto_enabled(on);
+        if let (true, Ok(before), Ok(mut st)) = (saved.is_err(), before, self.state.write()) {
+            *st = before;
+        }
+        saved
+    }
+
+    /// The only way to write state.json, see `AppPaths::update_state`. A failure is logged
+    /// here; callers that announce success must check the result.
+    pub fn update_state(&self, change: impl FnOnce(&mut AppState)) -> Result<(), String> {
+        let mut st = self.state.write().map_err(|_| "state lock poisoned")?;
+        self.paths
+            .update_state(&mut st, change)
+            .inspect_err(|e| log_msg(e))
+    }
+
+    /// Read from the file each time, another process may have loaded a colour since.
+    fn loaded_color(&self, key: &str) -> Option<ColorAdjust> {
+        let state = self
+            .paths
+            .read_state()
+            .or_else(|| self.state.read().ok().map(|s| s.clone()))?;
+        state.gpu_color.get(key).cloned()
+    }
+
+    fn note_loaded_color(&self, key: &str, color: Option<&ColorAdjust>) {
+        if self.loaded_color(key).as_ref() == color {
+            return;
+        }
+        // Logged by `update_state`, and the colour counts for this process either way.
+        let _ = self.update_state(|s| {
+            match color {
+                Some(c) => s.gpu_color.insert(key.to_string(), c.clone()),
+                None => s.gpu_color.remove(key),
+            };
+        });
+    }
+
+    pub fn active_profile(&self) -> Option<ProfileDef> {
+        let cfg = self.config.read().ok()?;
+        let st = self.state.read().ok()?;
+        if let Some(ref name) = st.active_profile {
+            if let Some(p) = cfg.find_profile(name) {
+                return Some(p.clone());
+            }
+        }
+        cfg.profiles.first().cloned()
+    }
+
+    pub fn displays(&self) -> Vec<Display> {
+        let cfg = self.config.read().ok();
+        Display::enumerate(cfg.as_deref())
+    }
+
+    pub fn matrix_for(d: &Display, a: &ColorAdjust) -> Mat3 {
+        build_matrix(a, d.effective_primaries())
+    }
+
+    pub fn gpu_matches(d: &Display, p: &ColorPreset) -> bool {
+        let Ok(id) = nvapi::display_id(&d.gdi_name) else {
+            return false;
+        };
+        let cur = nvapi::read_matrix(id);
+        nvapi::matrix_equals(cur.as_ref(), &Self::matrix_for(d, &p.adjust))
+    }
+
+    pub fn describe_gpu_color(d: &Display, cfg: &AppConfig) -> GpuColor {
+        match nvapi::display_id(&d.gdi_name) {
+            Err(e) => GpuColor::Unreadable(e),
+            Ok(id) => {
+                let Some(cur) = nvapi::read_matrix(id) else {
+                    return GpuColor::Off;
+                };
+                cfg.color_presets
+                    .iter()
+                    .find(|p| nvapi::matrix_equals(Some(&cur), &Self::matrix_for(d, &p.adjust)))
+                    .map_or(GpuColor::Custom, |p| GpuColor::Preset(p.name.clone()))
+            }
+        }
+    }
+
+    /// Applies a single color preset to a display (GPU CSC + Dithering + batched 6-Axis & Brightness DDC).
+    pub fn apply_preset(
+        &self,
+        d: &Display,
+        p: &ColorPreset,
+        force: bool,
+        gpu_only: bool,
+    ) -> Report {
+        let mut report = Report::default();
+        let dither = self.config.read().map(|c| c.dither).unwrap_or(true);
+
+        let Ok(mut tracker) = self.color_lock.lock() else {
+            return report;
+        };
+        if d.read_color().hdr_on {
+            return report;
+        }
+        let id = match nvapi::display_id(&d.gdi_name) {
+            Ok(id) => id,
+            Err(e) => {
+                report.fail(format!("{}: {e}", d.label()));
+                return report;
+            }
+        };
+
+        let m = Self::matrix_for(d, &p.adjust);
+        // Fix Bug 2: Never blindly rewrite an already-matching non-LUT matrix on startup/reconnect!
+        let action = gpu_action(
+            Some(&p.adjust),
+            nvapi::matrix_equals(nvapi::read_matrix(id).as_ref(), &m),
+            self.loaded_color(monitor_key(d)).as_ref(),
+            tracker.last_applied.get(&id),
+            force,
+        );
+        let result = match action {
+            GpuAction::Keep => Ok(false),
+            _ => write_gpu_color(id, &m, &p.adjust, action).map(|()| true),
+        };
+        match result {
+            Ok(written) => {
+                tracker.last_applied.insert(id, p.adjust.clone());
+                tracker.watch_backoff.remove(&id);
+                self.note_loaded_color(monitor_key(d), Some(&p.adjust));
+                if written {
+                    report.done(format!("{}: color \"{}\"", d.label(), p.name));
+                }
+            }
+            Err((_rc, err)) => {
+                report.fail(format!("{}: color \"{}\" ({err})", d.label(), p.name));
+            }
+        }
+
+        if dither {
+            match nvapi::ensure_dither_8bit_temporal(id) {
+                Ok(Some(dm)) => report.done(format!("{}: {dm}", d.label())),
+                Ok(None) => {}
+                Err(e) => report.dithering_failed(format!("{}: {e}", d.label())),
+            }
+        }
+
+        if gpu_only {
+            return report;
+        }
+
+        // Batched DDC session: open physical monitor handle ONCE for all 6-axis + brightness writes!
+        let want_six = d.def.as_ref().map(|x| x.six_axis).unwrap_or(false) && p.six_axis.is_some();
+        let want_bright = p.brightness_percent.is_some();
+        if want_six || want_bright {
+            if let Some(sess) = d.open_ddc() {
+                if let (true, Some(six)) = (
+                    d.def.as_ref().map(|x| x.six_axis).unwrap_or(false),
+                    p.six_axis,
+                ) {
+                    for (i, &raw) in six.iter().enumerate() {
+                        let code = 0x59 + i as u8;
+                        let v = raw.clamp(0, 255) as u32;
+                        if sess.read_vcp(code).map(|(c, _)| c) == Some(v) {
+                            continue;
+                        }
+                        if let Err(err) = sess.write_vcp(code, v) {
+                            report.fail(format!("{}: {err}", d.label()));
+                        }
+                    }
+                }
+                if let Some(pct) = p.brightness_percent {
+                    if let Some((cur, max)) = sess.read_vcp(0x10) {
+                        if max > 0 {
+                            let want =
+                                ((max as f64) * (pct.clamp(0, 100) as f64) / 100.0).round() as u32;
+                            if cur != want {
+                                match sess.write_vcp(0x10, want) {
+                                    Ok(()) => {
+                                        report.done(format!("{}: brightness {pct}%", d.label()))
+                                    }
+                                    Err(err) => report.fail(format!("{}: {err}", d.label())),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        report
+    }
+
+    /// Switches off what the driver reports as active and forgets the remembered colour.
+    /// If the driver cannot be read or switched off, the colour stays remembered.
+    /// `Ok(true)`: something was switched off.
+    fn switch_off(
+        &self,
+        key: &str,
+        active: Result<bool, String>,
+        disable: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let active = active?;
+        if active {
+            disable()?;
+        }
+        self.note_loaded_color(key, None);
+        Ok(active)
+    }
+
+    pub fn disable_gpu_color(&self, d: &Display) -> Report {
+        let mut report = Report::default();
+        let Ok(mut tracker) = self.color_lock.lock() else {
+            return report;
+        };
+        if d.read_color().hdr_on {
+            return report;
+        }
+        let Ok(id) = nvapi::display_id(&d.gdi_name) else {
+            return report;
+        };
+        tracker.last_applied.remove(&id);
+        tracker.watch_backoff.remove(&id);
+        let active = nvapi::query_active(id).map(|(on, _)| on);
+        let disable = || nvapi::disable(id).map_err(|(_, e)| e);
+        match self.switch_off(monitor_key(d), active, disable) {
+            Ok(true) => report.done(format!("{}: GPU color off", d.label())),
+            Ok(false) => {}
+            Err(e) => report.fail(format!("{}: {e}", d.label())),
+        }
+        report
+    }
+
+    /// Applies a profile, changing only settings that deviate from desired state.
+    pub fn apply(&self, profile: &ProfileDef, force_lut: bool, reason: &str) -> Report {
+        let mut changes = Report::default();
+        let cfg = match self.config.read() {
+            Ok(c) => c.clone(),
+            Err(_) => return changes,
+        };
+        let displays: Vec<Display> = Display::enumerate(Some(&cfg))
+            .into_iter()
+            .filter(|d| {
+                d.def
+                    .as_ref()
+                    .map(|def| profile.settings.contains_key(&def.key))
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        // 1. SDR-phase: HDR off, ACM/WCG, ICC profile, DDC (skipping 0x10 if ColorPreset overrides brightness!)
+        for d in &displays {
+            let Some(key) = d.def.as_ref().map(|x| x.key.as_str()) else {
+                continue;
+            };
+            let Some(s) = profile.settings.get(key) else {
+                continue;
+            };
+            let mut c = d.read_color();
+
+            if s.hdr == Some(false) && c.ok && c.hdr_on {
+                let rc = d.set_hdr(false);
+                changes.switched(rc, format!("{}: HDR off (rc={rc})", d.label()));
+                wait_for_color_state(d, |st| !st.hdr_on, Duration::from_millis(2000));
+                c = d.read_color();
+            }
+
+            if let Some(want_wcg) = s.wcg {
+                if c.ok && !c.hdr_on && c.wcg_on != want_wcg {
+                    let rc = d.set_wcg(want_wcg);
+                    changes.switched(
+                        rc,
+                        format!(
+                            "{}: ACM {} (rc={rc})",
+                            d.label(),
+                            if want_wcg { "on" } else { "off" }
+                        ),
+                    );
+                    wait_for_color_state(
+                        d,
+                        |st| st.wcg_on == want_wcg,
+                        Duration::from_millis(1000),
+                    );
+                }
+            }
+
+            if let Some(ref icc) = s.sdr_icc_profile {
+                if !icc.is_empty() {
+                    let cur = d.read_sdr_profile();
+                    if cur
+                        .as_deref()
+                        .map(|x| !x.eq_ignore_ascii_case(icc))
+                        .unwrap_or(true)
+                    {
+                        let res = d.set_sdr_profile(icc);
+                        let line = format!(
+                            "{}: color profile {} → {icc}",
+                            d.label(),
+                            cur.as_deref().unwrap_or("-")
+                        );
+                        changes.written(line, res);
+                    }
+                }
+            }
+
+            // Fix Bug 1 (Brightness ping-pong): If the ColorPreset sets BrightnessPercent,
+            // do NOT write Ddc["0x10"] first only to overwrite it milliseconds later!
+            let preset_sets_brightness = s
+                .color_preset
+                .as_deref()
+                .and_then(|name| cfg.find_preset(name))
+                .and_then(|p| p.brightness_percent)
+                .is_some();
+
+            if let Some(ref ddc_map) = s.ddc {
+                if !c.hdr_on && s.hdr != Some(true) && !ddc_map.is_empty() {
+                    if let Some(sess) = d.open_ddc() {
+                        for (k, &v) in ddc_map {
+                            let Ok(code) = parse_hex_u8(k) else { continue };
+                            if code == 0x10 && preset_sets_brightness {
+                                continue;
+                            }
+                            if sess.read_vcp(code).map(|(cur, _)| cur) == Some(v) {
+                                continue;
+                            }
+                            let line = format!("{}: DDC {k}={v}", d.label());
+                            changes.written(line, sess.write_vcp(code, v));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. GPU Color (disable before enabling HDR; apply preset in SDR)
+        for d in &displays {
+            let Some(key) = d.def.as_ref().map(|x| x.key.as_str()) else {
+                continue;
+            };
+            let Some(s) = profile.settings.get(key) else {
+                continue;
+            };
+            changes.add(self.apply_color_for_setting(d, s, &cfg, force_lut));
+        }
+
+        // 3. Enable HDR (after GPU CSC has been disabled cleanly)
+        for d in &displays {
+            let Some(key) = d.def.as_ref().map(|x| x.key.as_str()) else {
+                continue;
+            };
+            if profile.settings.get(key).and_then(|s| s.hdr) != Some(true) {
+                continue;
+            }
+            let c = d.read_color();
+            if c.ok && !c.hdr_on && c.hdr_supported {
+                let rc = d.set_hdr(true);
+                changes.switched(rc, format!("{}: HDR on (rc={rc})", d.label()));
+                wait_for_color_state(d, |st| st.hdr_on, Duration::from_millis(2000));
+            }
+        }
+
+        // The profile is applied even if this fails, which `update_state` logs.
+        let _ = self.update_state(|st| st.active_profile = Some(profile.name.clone()));
+
+        let summary = if changes.lines.is_empty() {
+            "everything already matched".to_string()
+        } else {
+            changes.lines.join("; ")
+        };
+        log_msg(&format!(
+            "Profile \"{}\" applied ({reason}): {summary}",
+            profile.name
+        ));
+        changes
+    }
+
+    fn apply_color_for_setting(
+        &self,
+        d: &Display,
+        s: &MonitorSettings,
+        cfg: &AppConfig,
+        force_lut: bool,
+    ) -> Report {
+        let mut report = Report::default();
+        if d.read_color().hdr_on {
+            return report;
+        }
+        if s.hdr == Some(true) {
+            return self.disable_gpu_color(d);
+        }
+        let Some(preset_name) = s.color_preset.as_deref().filter(|n| !n.is_empty()) else {
+            let loaded = self.loaded_color(monitor_key(d));
+            if gpu_action(None, false, loaded.as_ref(), None, force_lut) == GpuAction::Disable {
+                report.add(self.disable_gpu_color(d));
+            }
+            return report;
+        };
+        let Some(preset) = cfg.find_preset(preset_name) else {
+            report.fail(format!(
+                "{}: color preset \"{preset_name}\" is missing",
+                d.label()
+            ));
+            return report;
+        };
+        if d.detect_osd_mode()
+            .as_deref()
+            .map(|m| m.to_ascii_lowercase().starts_with("creator"))
+            .unwrap_or(false)
+        {
+            let off = self.disable_gpu_color(d);
+            report.done(format!(
+                "{} is set to Creator/sRGB in its own menu: GPU color off (it would apply twice).",
+                d.label()
+            ));
+            report.add(off);
+            return report;
+        }
+        report.add(self.apply_preset(d, preset, force_lut, false));
+        report
+    }
+
+    /// Periodic GPU CSC watchdog with exponential backoff & log deduplication (fixes -104 spam!).
+    pub fn color_watch(&self) -> Vec<String> {
+        let mut msgs = Vec::new();
+        if self.lab_active.load(Ordering::Relaxed) {
+            return msgs;
+        }
+        let Some(profile) = self.active_profile() else {
+            return msgs;
+        };
+        let cfg = match self.config.read() {
+            Ok(c) => c.clone(),
+            Err(_) => return msgs,
+        };
+
+        for d in Display::enumerate(Some(&cfg)) {
+            let Some(ref def) = d.def else { continue };
+            let Some(s) = profile.settings.get(&def.key) else {
+                continue;
+            };
+            if s.hdr == Some(true) {
+                continue;
+            }
+            let Some(ref preset_name) = s.color_preset else {
+                continue;
+            };
+            if preset_name.is_empty() || d.read_color().hdr_on {
+                continue;
+            }
+            let Some(preset) = cfg.find_preset(preset_name) else {
+                continue;
+            };
+            let Ok(id) = nvapi::display_id(&d.gdi_name) else {
+                continue;
+            };
+
+            let m = Self::matrix_for(&d, &preset.adjust);
+            if nvapi::matrix_equals(nvapi::read_matrix(id).as_ref(), &m) {
+                if let Ok(mut t) = self.color_lock.lock() {
+                    t.watch_backoff.remove(&id);
+                }
+                continue;
+            }
+
+            // Respect exponential backoff if previous apply failed (e.g. -104 during standby/DRM)
+            let now = Instant::now();
+            if let Ok(t) = self.color_lock.lock() {
+                if let Some(b) = t.watch_backoff.get(&id) {
+                    if now < b.next_retry {
+                        continue;
+                    }
+                }
+            }
+
+            if d.detect_osd_mode()
+                .as_deref()
+                .map(|mode| mode.to_ascii_lowercase().starts_with("creator"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+
+            let action = gpu_action(
+                Some(&preset.adjust),
+                false,
+                self.loaded_color(&def.key).as_ref(),
+                None,
+                false,
+            );
+            match write_gpu_color(id, &m, &preset.adjust, action) {
+                Ok(()) => {
+                    self.note_loaded_color(&def.key, Some(&preset.adjust));
+                    if let Ok(mut t) = self.color_lock.lock() {
+                        t.last_applied.insert(id, preset.adjust.clone());
+                        t.watch_backoff.remove(&id);
+                    }
+                    if cfg.dither {
+                        let _ = nvapi::ensure_dither_8bit_temporal(id);
+                    }
+                    msgs.push(format!("{}: color \"{}\"", d.label(), preset.name));
+                }
+                Err((_rc, err)) => {
+                    let msg = format!("{}: color \"{}\" ({err})", d.label(), preset.name);
+                    let mut should_log = true;
+                    if let Ok(mut t) = self.color_lock.lock() {
+                        let entry = t.watch_backoff.entry(id).or_insert_with(|| BackoffState {
+                            consecutive_errors: 0,
+                            next_retry: now,
+                            last_error_msg: String::new(),
+                        });
+                        entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
+                        let secs = match entry.consecutive_errors {
+                            1 => 15,
+                            2 => 45,
+                            3 => 120,
+                            _ => 300,
+                        };
+                        entry.next_retry = now + Duration::from_secs(secs);
+                        if entry.last_error_msg == msg && entry.consecutive_errors > 1 {
+                            should_log = false;
+                        } else {
+                            entry.last_error_msg = msg.clone();
+                        }
+                    }
+                    if should_log {
+                        msgs.push(format!("{msg} (backing off)"));
+                    }
+                }
+            }
+        }
+
+        if !msgs.is_empty() {
+            log_msg(&format!("Watchdog: GPU color: {}", msgs.join("; ")));
+        }
+        msgs
+    }
+
+    /// Compares current display state against desired profile without changing anything.
+    pub fn verify(&self, profile: &ProfileDef) -> Vec<String> {
+        let mut diffs = Vec::new();
+        let cfg = match self.config.read() {
+            Ok(c) => c.clone(),
+            Err(_) => return diffs,
+        };
+        for d in Display::enumerate(Some(&cfg)) {
+            let Some(ref def) = d.def else { continue };
+            let Some(s) = profile.settings.get(&def.key) else {
+                continue;
+            };
+            let c = d.read_color();
+            if let Some(want_hdr) = s.hdr {
+                if c.ok && c.hdr_on != want_hdr {
+                    diffs.push(format!(
+                        "{}: HDR is {}, should be {}",
+                        d.label(),
+                        if c.hdr_on { "on" } else { "off" },
+                        if want_hdr { "on" } else { "off" }
+                    ));
+                }
+            }
+            if let Some(want_wcg) = s.wcg {
+                if c.ok && !c.hdr_on && c.wcg_on != want_wcg {
+                    diffs.push(format!(
+                        "{}: ACM is {}, should be {}",
+                        d.label(),
+                        if c.wcg_on { "on" } else { "off" },
+                        if want_wcg { "on" } else { "off" }
+                    ));
+                }
+            }
+            if let Some(ref icc) = s.sdr_icc_profile {
+                if !icc.is_empty() {
+                    let cur = d.read_sdr_profile();
+                    if cur
+                        .as_deref()
+                        .map(|x| !x.eq_ignore_ascii_case(icc))
+                        .unwrap_or(true)
+                    {
+                        diffs.push(format!(
+                            "{}: color profile is {}, should be {icc}",
+                            d.label(),
+                            cur.as_deref().unwrap_or("-")
+                        ));
+                    }
+                }
+            }
+            if let Some(ref preset_name) = s.color_preset {
+                if !preset_name.is_empty() && s.hdr != Some(true) && !(c.ok && c.hdr_on) {
+                    if let Some(p) = cfg.find_preset(preset_name) {
+                        if !Self::gpu_matches(&d, p)
+                            && !d
+                                .detect_osd_mode()
+                                .as_deref()
+                                .map(|m| m.to_ascii_lowercase().starts_with("creator"))
+                                .unwrap_or(false)
+                        {
+                            diffs.push(format!(
+                                "{}: GPU color does not match \"{}\"",
+                                d.label(),
+                                p.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        diffs
+    }
+
+    pub fn status_text(&self) -> String {
+        let mut out = String::new();
+        let active = self.active_profile();
+        let cfg = self.config.read().map(|c| c.clone()).ok();
+        out.push_str(&format!(
+            "Active profile: {}\n",
+            active.as_ref().map(|p| p.name.as_str()).unwrap_or("-")
+        ));
+        out.push_str(&format!(
+            "NVIDIA driver: {}  (NVAPI: {})\n",
+            nvidia_driver_version().as_deref().unwrap_or("?"),
+            if nvapi::is_available() { "ok" } else { "n/a" }
+        ));
+
+        let displays = Display::enumerate(cfg.as_ref());
+        for d in &displays {
+            out.push('\n');
+            out.push_str(&format!(
+                "{}  ({}, target {})\n",
+                d.label(),
+                d.gdi_name,
+                d.target_id
+            ));
+            out.push_str(&format!("  Windows color mode: {}\n", d.read_color()));
+            out.push_str(&format!(
+                "  Profile for apps: {}\n",
+                d.read_app_profile().as_deref().unwrap_or("-")
+            ));
+            if let Some(ref c) = cfg {
+                out.push_str(&format!(
+                    "  GPU color: {}\n",
+                    Self::describe_gpu_color(d, c)
+                ));
+            }
+            if let Some(sess) = d.open_ddc() {
+                let b = sess
+                    .read_vcp(0x10)
+                    .map(|(c, m)| format!("{c}/{m}"))
+                    .unwrap_or_else(|| "n/a".into());
+                let k = sess
+                    .read_vcp(0x12)
+                    .map(|(c, m)| format!("{c}/{m}"))
+                    .unwrap_or_else(|| "n/a".into());
+                out.push_str(&format!("  Brightness: {b}   Contrast: {k}\n"));
+            } else {
+                out.push_str("  Brightness: n/a   Contrast: n/a\n");
+            }
+            if let Some(osd) = d.detect_osd_mode() {
+                out.push_str(&format!("  Monitor mode (detected via DDC): {osd}\n"));
+            }
+        }
+
+        let diffs = active.as_ref().map(|p| self.verify(p)).unwrap_or_default();
+        out.push('\n');
+        if diffs.is_empty() {
+            out.push_str("Check: everything matches the profile.\n");
+        } else {
+            out.push_str("Differences:\n  ");
+            out.push_str(&diffs.join("\n  "));
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn learn_scan_diff(
+        &self,
+        monitor: &str,
+        before: &str,
+        after: &str,
+        a: &BTreeMap<u8, (u32, u32)>,
+        b: &BTreeMap<u8, (u32, u32)>,
+    ) -> (String, Result<(), String>) {
+        let mut out = String::new();
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+        out.push_str(&format!(
+            "=== {ts}  {monitor}: \"{before}\" → \"{after}\"\n"
+        ));
+        let mut n = 0usize;
+        for code in 0u8..=255 {
+            let va = a.get(&code);
+            let vb = b.get(&code);
+            if va == vb {
+                continue;
+            }
+            let sa = va
+                .map(|(c, m)| format!("{c}/{m}"))
+                .unwrap_or_else(|| "-".into());
+            let sb = vb
+                .map(|(c, m)| format!("{c}/{m}"))
+                .unwrap_or_else(|| "-".into());
+            out.push_str(&format!("  0x{code:02X}: {sa} → {sb}\n"));
+            n += 1;
+        }
+        if n == 0 {
+            out.push_str("  no change found\n");
+        }
+        out.push_str(&format!(
+            "  ({} codes read before, {} after)\n",
+            a.len(),
+            b.len()
+        ));
+
+        let saved = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.paths.learn_log())
+            .and_then(|mut f| f.write_all(format!("{out}\n").as_bytes()))
+            .map_err(|e| e.to_string());
+        (out, saved)
+    }
+}
+
+/// Polls DisplayConfig briefly until the target state settles instead of sleeping blindly.
+fn wait_for_color_state<F: Fn(&crate::display::ColorState) -> bool>(
+    d: &Display,
+    predicate: F,
+    timeout: Duration,
+) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        thread::sleep(Duration::from_millis(120));
+        let st = d.read_color();
+        if st.ok && predicate(&st) {
+            thread::sleep(Duration::from_millis(250));
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn plain() -> ColorAdjust {
+        ColorAdjust::default()
+    }
+
+    /// Same matrix as `plain`, plus a gamma ramp.
+    fn ramp(gamma: f64) -> ColorAdjust {
+        ColorAdjust { gamma, ..plain() }
+    }
+
+    #[test]
+    fn leaving_a_gamma_ramp_resets_it_even_with_the_same_matrix() {
+        let (old, new) = (ramp(2.4), plain());
+        for (matches, written) in [(true, Some(&old)), (true, None), (false, None)] {
+            assert_eq!(
+                gpu_action(Some(&new), matches, Some(&old), written, false),
+                GpuAction::ResetThenWrite
+            );
+        }
+    }
+
+    #[test]
+    fn the_loaded_colour_is_shared_between_processes() {
+        let dir = std::env::temp_dir().join(format!("mp-test-loaded-{}", std::process::id()));
+        let paths = AppPaths { dir };
+        let _ = fs::remove_dir_all(&paths.dir);
+        let process = || {
+            let cfg = AppConfig::default_with_monitors(Vec::new());
+            Engine::from_loaded(paths.clone(), Ok(cfg), Vec::new())
+        };
+        let (daemon, dashboard) = (process(), process());
+        dashboard.note_loaded_color("m1", Some(&ramp(2.4)));
+        assert_eq!(daemon.loaded_color("m1"), Some(ramp(2.4)));
+        daemon.note_loaded_color("m1", None);
+        assert_eq!(dashboard.loaded_color("m1"), None);
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_failed_gpu_read_keeps_the_remembered_ramp() {
+        let dir = std::env::temp_dir().join(format!("mp-test-unread-{}", std::process::id()));
+        let paths = AppPaths { dir };
+        let _ = fs::remove_dir_all(&paths.dir);
+        let cfg = AppConfig::default_with_monitors(Vec::new());
+        let engine = Engine::from_loaded(paths.clone(), Ok(cfg), Vec::new());
+        engine.note_loaded_color("m1", Some(&ramp(2.4)));
+
+        let read_error = Err("Read: error".to_string());
+        let result = engine.switch_off("m1", read_error, || panic!("state unknown"));
+        assert!(result.is_err());
+        assert_eq!(engine.loaded_color("m1"), Some(ramp(2.4)));
+
+        // A failed switch-off keeps it as well.
+        let result = engine.switch_off("m1", Ok(true), || Err("Turn off".into()));
+        assert!(result.is_err());
+        assert_eq!(engine.loaded_color("m1"), Some(ramp(2.4)));
+
+        // Only a driver that reports nothing active, or a successful switch-off, clears it.
+        assert_eq!(engine.switch_off("m1", Ok(true), || Ok(())), Ok(true));
+        assert_eq!(engine.loaded_color("m1"), None);
+        engine.note_loaded_color("m1", Some(&ramp(2.4)));
+        let result = engine.switch_off("m1", Ok(false), || panic!("nothing active"));
+        assert_eq!(result, Ok(false));
+        assert_eq!(engine.loaded_color("m1"), None);
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn no_preset_takes_back_the_colour_this_program_loaded() {
+        for old in [plain(), ramp(2.4)] {
+            assert_eq!(
+                gpu_action(None, false, Some(&old), None, false),
+                GpuAction::Disable
+            );
+        }
+        // Nothing of ours is loaded: leave the colours of other tools alone.
+        assert_eq!(gpu_action(None, false, None, None, true), GpuAction::Keep);
+    }
+
+    #[test]
+    fn a_matching_colour_is_not_written_again() {
+        let (a, b) = (plain(), ramp(2.4));
+        for force in [false, true] {
+            assert_eq!(
+                gpu_action(Some(&a), true, None, None, force),
+                GpuAction::Keep
+            );
+            assert_eq!(
+                gpu_action(Some(&a), true, Some(&a), Some(&a), force),
+                GpuAction::Keep
+            );
+        }
+        assert_eq!(
+            gpu_action(Some(&b), true, Some(&b), Some(&b), false),
+            GpuAction::Keep
+        );
+        assert_eq!(
+            gpu_action(Some(&a), false, None, None, false),
+            GpuAction::Write
+        );
+    }
+
+    #[test]
+    fn a_gamma_ramp_is_written_unless_it_is_surely_loaded() {
+        let (a, b) = (ramp(2.4), ramp(2.0));
+        // Forced, new in this process, replaced by another process, other matrix.
+        for (matches, loaded, written, force) in [
+            (true, Some(&a), Some(&a), true),
+            (true, Some(&a), None, false),
+            (true, Some(&b), Some(&a), false),
+            (false, Some(&a), Some(&a), false),
+        ] {
+            assert_eq!(
+                gpu_action(Some(&a), matches, loaded, written, force),
+                GpuAction::Write
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_standing_in_for_config_json_are_never_saved() {
+        let dir = std::env::temp_dir().join(format!("mp-test-standin-{}", std::process::id()));
+        let paths = AppPaths { dir };
+        fs::create_dir_all(&paths.dir).unwrap();
+        // The file is fine again by the time of saving, e.g. a lock is gone.
+        fs::write(paths.config(), "{ \"Dither\": false }").unwrap();
+        let engine = Engine::from_loaded(paths.clone(), Err("locked".into()), Vec::new());
+        assert_eq!(engine.config_problem().as_deref(), Some("locked"));
+        assert!(engine.change_config(|c| c.dither = false).is_err());
+        assert!(engine.config.read().unwrap().dither);
+        assert_eq!(
+            fs::read_to_string(paths.config()).unwrap(),
+            "{ \"Dither\": false }"
+        );
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_change_counts_only_if_it_was_saved() {
+        let dir = std::env::temp_dir().join(format!("mp-test-change-{}", std::process::id()));
+        let paths = AppPaths { dir };
+        let _ = fs::remove_dir_all(&paths.dir);
+        fs::create_dir_all(&paths.dir).unwrap();
+        let cfg = AppConfig::default_with_monitors(Vec::new());
+        let engine = Engine::from_loaded(paths.clone(), Ok(cfg), Vec::new());
+
+        engine.change_config(|c| c.dither = false).unwrap();
+        assert!(!engine.config.read().unwrap().dither);
+        assert!(!paths.load_config(Vec::new()).unwrap().dither);
+
+        // A folder in the file's place cannot be read or replaced.
+        fs::remove_file(paths.config()).unwrap();
+        fs::create_dir(paths.config()).unwrap();
+        assert!(engine.change_config(|c| c.dither = true).is_err());
+        assert!(!engine.config.read().unwrap().dither);
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    /// An engine on an empty folder in which a folder takes the place of `blocked`, so
+    /// that this file can neither be read nor written.
+    fn blocked_engine(name: &str, blocked: &str) -> Engine {
+        let dir = std::env::temp_dir().join(format!("mp-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(blocked)).unwrap();
+        let cfg = AppConfig::default_with_monitors(Vec::new());
+        Engine::from_loaded(AppPaths { dir }, Ok(cfg), Vec::new())
+    }
+
+    #[test]
+    fn a_learn_scan_that_cannot_be_written_says_so() {
+        let engine = blocked_engine("learn", "lern-scans.txt");
+        let scan = BTreeMap::from([(0x10u8, (1u32, 100u32))]);
+        let (text, saved) =
+            engine.learn_scan_diff("Monitor A", "before", "after", &BTreeMap::new(), &scan);
+        assert!(text.contains("0x10"));
+        assert!(saved.is_err());
+        let _ = fs::remove_dir_all(&engine.paths.dir);
+    }
+
+    #[test]
+    fn a_switch_that_cannot_be_written_says_so() {
+        let engine = blocked_engine("switch-blocked", "state.json");
+        // The dashboard takes it back, the tray keeps it for as long as it runs.
+        assert!(engine.save_auto_enabled(false).is_err());
+        assert!(engine.auto_enabled());
+        assert!(engine.set_auto_enabled(false).is_err());
+        assert!(!engine.auto_enabled());
+        let _ = fs::remove_dir_all(&engine.paths.dir);
+    }
+
+    #[test]
+    fn a_change_keeps_what_another_process_saved() {
+        let dir = std::env::temp_dir().join(format!("mp-test-two-writers-{}", std::process::id()));
+        let paths = AppPaths { dir };
+        let _ = fs::remove_dir_all(&paths.dir);
+        let cfg = AppConfig::default_with_monitors(Vec::new());
+        paths.save_config(&cfg).unwrap();
+        let window = Engine::for_test(paths.clone(), cfg.clone());
+        let daemon = Engine::for_test(paths.clone(), cfg);
+
+        daemon.change_config(|c| c.auto.rules.clear()).unwrap();
+        window.change_config(|c| c.dither = false).unwrap();
+
+        let saved = paths.load_config(Vec::new()).unwrap();
+        assert!(!saved.dither);
+        assert!(saved.auto.rules.is_empty());
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_refused_change_saves_nothing() {
+        let dir = std::env::temp_dir().join(format!("mp-test-refused-{}", std::process::id()));
+        let paths = AppPaths { dir };
+        let _ = fs::remove_dir_all(&paths.dir);
+        let engine = Engine::for_test(paths.clone(), AppConfig::default_with_monitors(Vec::new()));
+        let refused: Result<(), String> = engine.try_change_config(|c| {
+            c.dither = false;
+            Err("no".into())
+        });
+        assert_eq!(refused, Err("no".into()));
+        assert!(engine.config.read().unwrap().dither);
+        assert!(!paths.config().exists());
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+}

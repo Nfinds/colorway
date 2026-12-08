@@ -1,0 +1,847 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::os::raw::c_void;
+use std::os::windows::ffi::OsStringExt;
+use std::sync::OnceLock;
+
+use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::Devices::Display::{
+    DestroyPhysicalMonitors, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
+    GetDisplayConfigBufferSizes, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, QueryDisplayConfig,
+    SetVCPFeature, DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, PHYSICAL_MONITOR, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::{LocalFree, BOOL, HLOCAL, LPARAM, LUID, RECT};
+use windows::Win32::Graphics::Gdi::{
+    CreateDCW, DeleteDC, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW,
+    DISPLAY_DEVICEW, HDC, HMONITOR, MONITORINFOEXW,
+};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+    KEY_READ, REG_VALUE_TYPE,
+};
+use windows::Win32::UI::ColorSystem::GetICMProfileW;
+
+use crate::color_math::Primaries;
+use crate::config::{AppConfig, MonitorDef};
+use crate::modesig::match_signature;
+
+// DisplayConfig device info types (Windows 11 24H2+ wingdi.h)
+const DI_GET_SOURCE_NAME: i32 = 1;
+const DI_GET_TARGET_NAME: i32 = 2;
+const DI_SET_ADVANCED_COLOR_STATE: i32 = 10;
+const DI_GET_ADVANCED_COLOR_INFO_2: i32 = 15;
+const DI_SET_HDR_STATE: i32 = 16;
+const DI_SET_WCG_STATE: i32 = 17;
+
+// Windows Color System constants
+const SCOPE_USER: i32 = 1;
+const CPT_ICC: i32 = 0;
+const CPST_STANDARD_DISPLAY_COLOR_MODE: i32 = 7;
+const CLASS_MONITOR: u32 = 0x6D6E7472; // 'mntr'
+
+/// Safe VCP whitelist for DDC/CI writes (Brightness, Contrast, Color Preset, RGB Gain, 6-Axis Saturation).
+pub const WRITABLE_VCP: &[u8] = &[
+    0x10, 0x12, 0x14, 0x16, 0x18, 0x1A, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E,
+];
+
+#[repr(C)]
+struct TargetName {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    flags: u32,
+    output_technology: i32,
+    edid_manufacture_id: u16,
+    edid_product_code_id: u16,
+    connector_instance: u32,
+    friendly_name: [u16; 64],
+    device_path: [u16; 128],
+}
+
+#[repr(C)]
+struct SourceName {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    view_gdi_device_name: [u16; 32],
+}
+
+#[repr(C)]
+struct AdvColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+    color_encoding: i32,
+    bits_per_color_channel: u32,
+    active_color_mode: i32,
+}
+
+#[repr(C)]
+struct SetFlag {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ColorState {
+    pub ok: bool,
+    pub mode: &'static str,
+    pub hdr_supported: bool,
+    pub hdr_on: bool,
+    #[allow(dead_code)]
+    pub wcg_supported: bool,
+    pub wcg_on: bool,
+    pub bits: u32,
+}
+
+impl std::fmt::Display for ColorState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.ok {
+            write!(
+                f,
+                "{} (HDR {}, ACM {}, {} bit)",
+                self.mode,
+                if self.hdr_on { "on" } else { "off" },
+                if self.wcg_on { "on" } else { "off" },
+                self.bits
+            )
+        } else {
+            write!(f, "color mode not readable")
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Display {
+    pub target_id: u32,
+    pub source_id: u32,
+    pub adapter: LUID,
+    pub friendly_name: String,
+    pub device_path: String,
+    pub gdi_name: String,
+    pub def: Option<MonitorDef>,
+    pub edid_primaries: Option<Primaries>,
+}
+
+impl Display {
+    pub fn label(&self) -> &str {
+        self.def
+            .as_ref()
+            .map(|d| d.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if !self.friendly_name.is_empty() {
+                    &self.friendly_name
+                } else {
+                    &self.gdi_name
+                }
+            })
+    }
+
+    pub fn effective_primaries(&self) -> Primaries {
+        if let Some(p) = self.def.as_ref().and_then(|d| d.primaries) {
+            if p.is_valid() {
+                return p;
+            }
+        }
+        if let Some(p) = self.edid_primaries {
+            if p.is_valid() {
+                return p;
+            }
+        }
+        Primaries::SRGB
+    }
+
+    pub fn enumerate(cfg: Option<&AppConfig>) -> Vec<Display> {
+        let mut np = 0u32;
+        let mut nm = 0u32;
+        unsafe {
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err()
+                || np == 0
+            {
+                return Vec::new();
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+            if QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut np,
+                paths.as_mut_ptr(),
+                &mut nm,
+                modes.as_mut_ptr(),
+                None,
+            )
+            .is_err()
+            {
+                return Vec::new();
+            }
+
+            let mut out = Vec::with_capacity(np as usize);
+            for p in paths.iter().take(np as usize) {
+                let mut t: TargetName = std::mem::zeroed();
+                t.header = header(
+                    DI_GET_TARGET_NAME,
+                    std::mem::size_of::<TargetName>(),
+                    p.targetInfo.adapterId,
+                    p.targetInfo.id,
+                );
+                let _ = DisplayConfigGetDeviceInfo(&mut t.header);
+
+                let mut s: SourceName = std::mem::zeroed();
+                s.header = header(
+                    DI_GET_SOURCE_NAME,
+                    std::mem::size_of::<SourceName>(),
+                    p.sourceInfo.adapterId,
+                    p.sourceInfo.id,
+                );
+                let _ = DisplayConfigGetDeviceInfo(&mut s.header);
+
+                let friendly_name = utf16_z(&t.friendly_name);
+                let device_path = utf16_z(&t.device_path);
+                let gdi_name = utf16_z(&s.view_gdi_device_name);
+                let edid_primaries = read_edid_primaries(&device_path);
+                let def = cfg.and_then(|c| {
+                    let dp_low = device_path.to_lowercase();
+                    c.monitors
+                        .iter()
+                        .find(|m| {
+                            !m.match_str.is_empty() && dp_low.contains(&m.match_str.to_lowercase())
+                        })
+                        .cloned()
+                });
+
+                out.push(Display {
+                    target_id: p.targetInfo.id,
+                    source_id: p.sourceInfo.id,
+                    adapter: p.targetInfo.adapterId,
+                    friendly_name,
+                    device_path,
+                    gdi_name,
+                    def,
+                    edid_primaries,
+                });
+            }
+            out
+        }
+    }
+
+    /// Discovers currently connected displays as MonitorDef entries for a fresh config.
+    pub fn discover_monitor_defs() -> Vec<MonitorDef> {
+        let displays = Display::enumerate(None);
+        let mut defs = Vec::new();
+        for (i, d) in displays.into_iter().enumerate() {
+            let match_str =
+                extract_edid_id(&d.device_path).unwrap_or_else(|| format!("DISPLAY{}", i + 1));
+            let key = format!("monitor{}", i + 1);
+            let name = if !d.friendly_name.is_empty() {
+                d.friendly_name
+            } else {
+                format!("Monitor {} ({})", i + 1, match_str)
+            };
+            defs.push(MonitorDef {
+                key,
+                name,
+                match_str,
+                primaries: d.edid_primaries.or(Some(Primaries::SRGB)),
+                six_axis: false,
+                mode_signatures: Vec::new(),
+            });
+        }
+        defs
+    }
+
+    pub fn read_color(&self) -> ColorState {
+        unsafe {
+            let mut a: AdvColorInfo2 = std::mem::zeroed();
+            a.header = header(
+                DI_GET_ADVANCED_COLOR_INFO_2,
+                std::mem::size_of::<AdvColorInfo2>(),
+                self.adapter,
+                self.target_id,
+            );
+            let rc = DisplayConfigGetDeviceInfo(&mut a.header);
+            ColorState {
+                ok: rc == 0,
+                mode: match a.active_color_mode {
+                    0 => "SDR",
+                    1 => "ACM/WCG",
+                    2 => "HDR",
+                    _ => "?",
+                },
+                hdr_supported: (a.value & 0x10) != 0,
+                hdr_on: (a.value & 0x20) != 0,
+                wcg_supported: (a.value & 0x40) != 0,
+                wcg_on: (a.value & 0x80) != 0,
+                bits: a.bits_per_color_channel,
+            }
+        }
+    }
+
+    // The binding takes `*const`, but the pointer stays derived from `&mut` on purpose:
+    // the Windows SDK declares the packet parameter as non-const.
+    #[allow(clippy::unnecessary_mut_passed)]
+    fn set_flag(&self, info_type: i32, on: bool) -> i32 {
+        unsafe {
+            let mut s = SetFlag {
+                header: header(
+                    info_type,
+                    std::mem::size_of::<SetFlag>(),
+                    self.adapter,
+                    self.target_id,
+                ),
+                value: if on { 1 } else { 0 },
+            };
+            DisplayConfigSetDeviceInfo(&mut s.header)
+        }
+    }
+
+    pub fn set_hdr(&self, on: bool) -> i32 {
+        let rc = self.set_flag(DI_SET_HDR_STATE, on);
+        if rc != 0 {
+            self.set_flag(DI_SET_ADVANCED_COLOR_STATE, on)
+        } else {
+            0
+        }
+    }
+
+    pub fn set_wcg(&self, on: bool) -> i32 {
+        self.set_flag(DI_SET_WCG_STATE, on)
+    }
+
+    // --- Windows Color System (ICC / WCS) ---
+
+    pub fn read_sdr_profile(&self) -> Option<String> {
+        let m = mscms()?;
+        let mut scope: i32 = 0;
+        unsafe {
+            let _ = (m.get_user_scope)(self.adapter, self.source_id, &mut scope);
+            let mut ptr: *mut u16 = std::ptr::null_mut();
+            let hr = (m.get_display_default)(
+                scope,
+                self.adapter,
+                self.source_id,
+                CPT_ICC,
+                CPST_STANDARD_DISPLAY_COLOR_MODE,
+                &mut ptr,
+            );
+            if hr == 0 && !ptr.is_null() {
+                let s = utf16_ptr(ptr);
+                // Microsoft docs: ColorProfileGetDisplayDefault allocates via LocalAlloc -> LocalFree
+                let _ = LocalFree(HLOCAL(ptr as *mut c_void));
+                Some(s)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn read_app_profile(&self) -> Option<String> {
+        let dev: Vec<u16> = self.gdi_name.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let dc = CreateDCW(PCWSTR::null(), PCWSTR(dev.as_ptr()), PCWSTR::null(), None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let mut size = 260u32;
+            let mut buf = vec![0u16; 260];
+            let ok =
+                GetICMProfileW(dc, &mut size, windows::core::PWSTR(buf.as_mut_ptr())).as_bool();
+            let _ = DeleteDC(dc);
+            if ok {
+                let full = utf16_z(&buf);
+                std::path::Path::new(&full)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(String::from)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn wcs_device_id(&self) -> Option<String> {
+        let match_str = self.def.as_ref()?.match_str.to_lowercase();
+        let dev: Vec<u16> = self.gdi_name.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let mut i = 0u32;
+            loop {
+                let mut dd = DISPLAY_DEVICEW {
+                    cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                    ..Default::default()
+                };
+                if !EnumDisplayDevicesW(PCWSTR(dev.as_ptr()), i, &mut dd, 0).as_bool() {
+                    break;
+                }
+                let id = utf16_z(&dd.DeviceID);
+                if id.to_lowercase().contains(&match_str) {
+                    return Some(id);
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+
+    pub fn set_sdr_profile(&self, profile: &str) -> Result<(), String> {
+        let m = mscms().ok_or_else(|| "mscms.dll not available".to_string())?;
+        let mut scope = 0i32;
+        unsafe {
+            let _ = (m.get_user_scope)(self.adapter, self.source_id, &mut scope);
+            if scope != SCOPE_USER {
+                let dev = self
+                    .wcs_device_id()
+                    .ok_or_else(|| "device name for the color profile not found".to_string())?;
+                let dev_w: Vec<u16> = dev.encode_utf16().chain(Some(0)).collect();
+                let _ = (m.set_use_per_user)(dev_w.as_ptr(), CLASS_MONITOR, 1);
+            }
+            let prof_w: Vec<u16> = profile.encode_utf16().chain(Some(0)).collect();
+            let hr1 = (m.add_assoc)(
+                SCOPE_USER,
+                prof_w.as_ptr(),
+                self.adapter,
+                self.source_id,
+                1,
+                0,
+            );
+            let hr2 = (m.set_default_assoc)(
+                SCOPE_USER,
+                prof_w.as_ptr(),
+                CPT_ICC,
+                CPST_STANDARD_DISPLAY_COLOR_MODE,
+                self.adapter,
+                self.source_id,
+            );
+            if hr1 == 0 && hr2 == 0 {
+                Ok(())
+            } else {
+                Err(format!("profile API hr=0x{:X}/0x{:X}", hr1, hr2))
+            }
+        }
+    }
+
+    // --- Batched DDC/CI ---
+
+    pub fn open_ddc(&self) -> Option<DdcSession> {
+        DdcSession::open(&self.gdi_name)
+    }
+
+    pub fn scan_all_vcp(&self) -> BTreeMap<u8, (u32, u32)> {
+        let Some(sess) = self.open_ddc() else {
+            return BTreeMap::new();
+        };
+        let mut res = BTreeMap::new();
+        for c in 0u8..=255 {
+            if let Some(v) = sess.read_vcp(c) {
+                res.insert(c, v);
+            }
+        }
+        res
+    }
+
+    pub fn detect_osd_mode(&self) -> Option<String> {
+        let sigs = &self.def.as_ref()?.mode_signatures;
+        if sigs.is_empty() {
+            return None;
+        }
+        let sess = self.open_ddc()?;
+        Some(match_signature(sigs, |code| {
+            sess.read_vcp(code).map(|(current, _)| current)
+        }))
+    }
+}
+
+/// RAII wrapper around a physical monitor handle so multiple DDC reads/writes share one handle.
+pub struct DdcSession {
+    monitors: Vec<PHYSICAL_MONITOR>,
+}
+
+impl DdcSession {
+    pub fn open(gdi_name: &str) -> Option<Self> {
+        let hmon = find_hmonitor(gdi_name)?;
+        unsafe {
+            let mut count = 0u32;
+            GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).ok()?;
+            if count == 0 {
+                return None;
+            }
+            let mut monitors = vec![PHYSICAL_MONITOR::default(); count as usize];
+            GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors).ok()?;
+            Some(Self { monitors })
+        }
+    }
+
+    pub fn read_vcp(&self, code: u8) -> Option<(u32, u32)> {
+        let h = self.monitors.first()?.hPhysicalMonitor;
+        let mut cur = 0u32;
+        let mut max = 0u32;
+        let ok =
+            unsafe { GetVCPFeatureAndVCPFeatureReply(h, code, None, &mut cur, Some(&mut max)) };
+        if ok != 0 {
+            Some((cur, max))
+        } else {
+            None
+        }
+    }
+
+    pub fn write_vcp(&self, code: u8, value: u32) -> Result<(), String> {
+        if !WRITABLE_VCP.contains(&code) {
+            return Err(format!("code 0x{:02X} is blocked", code));
+        }
+        let h = self
+            .monitors
+            .first()
+            .ok_or_else(|| "no physical monitor".to_string())?
+            .hPhysicalMonitor;
+        let ok = unsafe { SetVCPFeature(h, code, value) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(format!("DDC 0x{:02X}={value} failed", code))
+        }
+    }
+}
+
+impl Drop for DdcSession {
+    fn drop(&mut self) {
+        if !self.monitors.is_empty() {
+            unsafe {
+                let _ = DestroyPhysicalMonitors(&self.monitors);
+            }
+        }
+    }
+}
+
+pub fn find_hmonitor(gdi_name: &str) -> Option<HMONITOR> {
+    struct Ctx<'a> {
+        target: &'a str,
+        found: Option<HMONITOR>,
+    }
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let ctx = &mut *(data.0 as *mut Ctx<'_>);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _).as_bool() {
+            let dev = utf16_z(&mi.szDevice);
+            if dev.eq_ignore_ascii_case(ctx.target) {
+                ctx.found = Some(hmon);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        target: gdi_name,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_proc),
+            LPARAM(&mut ctx as *mut _ as isize),
+        );
+    }
+    ctx.found
+}
+
+pub fn monitor_bounds(gdi_name: &str) -> Option<(i32, i32, i32, i32)> {
+    let hmon = find_hmonitor(gdi_name)?;
+    unsafe {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _).as_bool() {
+            let r = mi.monitorInfo.rcMonitor;
+            Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+        } else {
+            None
+        }
+    }
+}
+
+/// Parses hex VCP code like `"0x10"` or `"10"`.
+pub fn parse_hex_u8(s: &str) -> Result<u8, String> {
+    let clean = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+    u8::from_str_radix(clean, 16).map_err(|_| format!("invalid VCP code: {s}"))
+}
+
+fn header(info_type: i32, size: usize, adapter: LUID, id: u32) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(info_type),
+        size: size as u32,
+        adapterId: adapter,
+        id,
+    }
+}
+
+// --- Dynamic mscms.dll loader (Windows 11 WCS per-display API) ---
+
+type ColorProfileAddAssocFn =
+    unsafe extern "system" fn(i32, *const u16, LUID, u32, i32, i32) -> i32;
+type ColorProfileSetDefaultFn =
+    unsafe extern "system" fn(i32, *const u16, i32, i32, LUID, u32) -> i32;
+type ColorProfileGetDefaultFn =
+    unsafe extern "system" fn(i32, LUID, u32, i32, i32, *mut *mut u16) -> i32;
+type ColorProfileGetUserScopeFn = unsafe extern "system" fn(LUID, u32, *mut i32) -> i32;
+type WcsSetUsePerUserFn = unsafe extern "system" fn(*const u16, u32, i32) -> i32;
+
+struct MscmsApi {
+    add_assoc: ColorProfileAddAssocFn,
+    set_default_assoc: ColorProfileSetDefaultFn,
+    get_display_default: ColorProfileGetDefaultFn,
+    get_user_scope: ColorProfileGetUserScopeFn,
+    set_use_per_user: WcsSetUsePerUserFn,
+}
+
+unsafe impl Send for MscmsApi {}
+unsafe impl Sync for MscmsApi {}
+
+static MSCMS: OnceLock<Option<MscmsApi>> = OnceLock::new();
+
+fn mscms() -> Option<&'static MscmsApi> {
+    MSCMS
+        .get_or_init(|| unsafe {
+            let dll: Vec<u16> = "mscms.dll\0".encode_utf16().collect();
+            let m = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+            macro_rules! proc {
+                ($name:literal, $ty:ty) => {{
+                    let p = GetProcAddress(m, PCSTR($name.as_ptr()))?;
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
+                }};
+            }
+            Some(MscmsApi {
+                add_assoc: proc!(
+                    b"ColorProfileAddDisplayAssociation\0",
+                    ColorProfileAddAssocFn
+                ),
+                set_default_assoc: proc!(
+                    b"ColorProfileSetDisplayDefaultAssociation\0",
+                    ColorProfileSetDefaultFn
+                ),
+                get_display_default: proc!(
+                    b"ColorProfileGetDisplayDefault\0",
+                    ColorProfileGetDefaultFn
+                ),
+                get_user_scope: proc!(
+                    b"ColorProfileGetDisplayUserScope\0",
+                    ColorProfileGetUserScopeFn
+                ),
+                set_use_per_user: proc!(b"WcsSetUsePerUserProfiles\0", WcsSetUsePerUserFn),
+            })
+        })
+        .as_ref()
+}
+
+// --- EDID Primaries from Registry ---
+
+/// Extracts the 7-char EDID ID (e.g. `ABC1234`) from `\\?\DISPLAY#ABC1234#5&...#{guid}`.
+pub fn extract_edid_id(device_path: &str) -> Option<String> {
+    let parts: Vec<&str> = device_path.split('#').collect();
+    if parts.len() >= 2 && !parts[1].is_empty() {
+        Some(parts[1].to_string())
+    } else {
+        None
+    }
+}
+
+/// Reads the monitor's EDID chromaticity coordinates (bytes 25..34) from Windows Registry.
+pub fn read_edid_primaries(device_path: &str) -> Option<Primaries> {
+    let parts: Vec<&str> = device_path.split('#').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let subkey = format!(
+        "SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{}\\{}\\Device Parameters",
+        parts[1], parts[2]
+    );
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let val_w: Vec<u16> = "EDID\0".encode_utf16().collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut kind = REG_VALUE_TYPE(0);
+        let mut len = 0u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut kind),
+            None,
+            Some(&mut len),
+        )
+        .is_ok();
+        let mut buf = vec![0u8; len as usize];
+        let read_ok = ok
+            && len >= 35
+            && RegQueryValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr()),
+                Some(&mut len),
+            )
+            .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !read_ok {
+            return None;
+        }
+        parse_edid_chromaticity(&buf)
+    }
+}
+
+/// Decodes 10-bit CIE 1931 xy primaries + white point from EDID 1.x bytes 25..35.
+pub fn parse_edid_chromaticity(edid: &[u8]) -> Option<Primaries> {
+    if edid.len() < 35 {
+        return None;
+    }
+    let rg_low = edid[25] as u32;
+    let bw_low = edid[26] as u32;
+    let coord = |msb: u8, lsb_bits: u32| -> f64 {
+        (((msb as u32) << 2) | (lsb_bits & 0x3)) as f64 / 1024.0
+    };
+    let p = Primaries {
+        rx: coord(edid[27], rg_low >> 6),
+        ry: coord(edid[28], rg_low >> 4),
+        gx: coord(edid[29], rg_low >> 2),
+        gy: coord(edid[30], rg_low),
+        bx: coord(edid[31], bw_low >> 6),
+        by: coord(edid[32], bw_low >> 4),
+        wx: coord(edid[33], bw_low >> 2),
+        wy: coord(edid[34], bw_low),
+    };
+    if p.is_valid() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Reads the installed NVIDIA display driver version from Registry.
+pub fn nvidia_driver_version() -> Option<String> {
+    let base: Vec<u16> =
+        "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\0"
+            .encode_utf16()
+            .collect();
+    unsafe {
+        let mut cls = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(base.as_ptr()),
+            0,
+            KEY_READ,
+            &mut cls,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut idx = 0u32;
+        let mut found = None;
+        loop {
+            let mut name_buf = [0u16; 64];
+            let mut name_len = name_buf.len() as u32;
+            if RegEnumKeyExW(
+                cls,
+                idx,
+                windows::core::PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                windows::core::PWSTR::null(),
+                None,
+                None,
+            )
+            .is_err()
+            {
+                break;
+            }
+            idx += 1;
+            let sub = utf16_z(&name_buf[..name_len as usize]);
+            if sub.parse::<u32>().is_err() {
+                continue;
+            }
+            let sub_w: Vec<u16> = sub.encode_utf16().chain(Some(0)).collect();
+            let mut k = HKEY::default();
+            if RegOpenKeyExW(cls, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut k).is_ok() {
+                let provider = reg_read_string(k, "ProviderName");
+                if provider
+                    .as_deref()
+                    .map(|p| p.to_ascii_uppercase().contains("NVIDIA"))
+                    .unwrap_or(false)
+                {
+                    found = reg_read_string(k, "DriverVersion");
+                    let _ = RegCloseKey(k);
+                    break;
+                }
+                let _ = RegCloseKey(k);
+            }
+        }
+        let _ = RegCloseKey(cls);
+        found
+    }
+}
+
+fn reg_read_string(hkey: HKEY, name: &str) -> Option<String> {
+    let name_w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut kind = REG_VALUE_TYPE(0);
+        let mut len = 0u32;
+        if RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut kind),
+            None,
+            Some(&mut len),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        if len < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        if RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut len),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        Some(utf16_z(&buf))
+    }
+}
+
+pub fn utf16_z(slice: &[u16]) -> String {
+    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    OsString::from_wide(&slice[..len])
+        .to_string_lossy()
+        .into_owned()
+}
+
+unsafe fn utf16_ptr(ptr: *const u16) -> String {
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    utf16_z(std::slice::from_raw_parts(ptr, len))
+}

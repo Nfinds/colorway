@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Colorway">
+  <title>Colorway</title>
+  <!-- Ink disc, emerald ring as outer edge, transparent outside. -->
+  <circle cx="256" cy="256" r="240.64" fill="#0B0B0C" stroke="#10936B" stroke-width="30.72"/>
+  <!-- One screen, two looks: the tone curve splits it into a dark and a lit half. -->
+  <rect x="112" y="138" width="288" height="196" rx="24" fill="none" stroke="#FFFFFF" stroke-width="24"/>
+  <path d="M130 334 C262 334 250 138 382 138 H376 Q400 138 400 162 V310 Q400 334 376 334 Z" fill="#FFFFFF"/>
+  <path d="M234 340 H278 V376 H234 Z" fill="#FFFFFF"/>
+  <rect x="180" y="372" width="152" height="24" rx="12" fill="#FFFFFF"/>
+</svg>

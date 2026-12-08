@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-label="Colorway">
+  <title>Colorway (24 px)</title>
+  <!-- Simplified drawing for 24 px, snapped to its own pixel grid. -->
+  <circle cx="12" cy="12" r="11.28" fill="#0B0B0C" stroke="#10936B" stroke-width="1.44"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M5 5 H19 V16 H5 Z M7 7 V14 L17 7 Z"/>
+  <path fill="#FFFFFF" d="M11 16 H13 V17 H16 V19 H8 V17 H11 Z"/>
+</svg>

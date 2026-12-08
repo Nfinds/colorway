@@ -1,0 +1,1750 @@
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use chrono::Local;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::color_math::{ColorAdjust, Primaries};
+
+pub const CURRENT_VERSION: u32 = 5;
+pub const PROFILE_DESKTOP: &str = "Desktop";
+pub const PROFILE_VIVID: &str = "Game (SDR)";
+pub const PROFILE_HDR: &str = "Movies & HDR games (HDR)";
+
+pub const PRESET_NATURAL: &str = "Natural+";
+pub const PRESET_VIVID: &str = "Vivid";
+pub const PRESET_ACCURATE: &str = "Accurate";
+pub const PRESET_NATIVE: &str = "Native";
+
+const RULE_PLAYERS: &str = "Video players";
+const RULE_STREAMING: &str = "Streaming (browser and Store apps)";
+const RULE_HDR_GAMES: &str = "HDR games";
+const RULE_GAMES: &str = "Games";
+
+// Default names of the German releases and what replaced them. Profile and preset names are
+// keys in config.json and state.json, so stored ones are renamed on load, once.
+const OLD_PROFILE_VIVID: &str = "Spiel (SDR)";
+const OLD_PROFILES: [(&str, &str); 2] = [
+    (OLD_PROFILE_VIVID, PROFILE_VIVID),
+    ("Film/Serie und HDR-Spiel (HDR)", PROFILE_HDR),
+];
+const OLD_PRESETS: [(&str, &str); 4] = [
+    ("Natürlich+", PRESET_NATURAL),
+    ("Kräftig", PRESET_VIVID),
+    ("Genau", PRESET_ACCURATE),
+    ("Nativ", PRESET_NATIVE),
+];
+const OLD_RULES: [(&str, &str); 4] = [
+    ("Videoplayer", RULE_PLAYERS),
+    ("Streaming (Browser und Store-Apps)", RULE_STREAMING),
+    ("Spiele mit HDR", RULE_HDR_GAMES),
+    ("Spiele", RULE_GAMES),
+];
+
+/// The English successor of an old default name.
+fn successor(table: &[(&str, &'static str)], name: &str) -> Option<&'static str> {
+    table
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map(|(_, new)| *new)
+}
+
+const MAX_LOG_BYTES: u64 = 1024 * 1024; // 1 MiB log rotation
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AppConfig {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default = "default_true")]
+    pub dither: bool,
+    #[serde(default = "default_check_interval")]
+    pub check_interval_seconds: u32,
+    #[serde(default)]
+    pub monitors: Vec<MonitorDef>,
+    #[serde(default)]
+    pub profiles: Vec<ProfileDef>,
+    #[serde(default)]
+    pub color_presets: Vec<ColorPreset>,
+    #[serde(default)]
+    pub auto: AutoConfig,
+    #[serde(default)]
+    pub jellyfin: JellyfinConfig,
+    /// The German default names have been renamed, or there never were any. Whatever a
+    /// name is from then on, the user chose it.
+    #[serde(default)]
+    pub english_names: bool,
+}
+
+fn default_version() -> u32 {
+    CURRENT_VERSION
+}
+fn default_true() -> bool {
+    true
+}
+fn default_check_interval() -> u32 {
+    120
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MonitorDef {
+    pub key: String,
+    pub name: String,
+    #[serde(rename = "Match")]
+    pub match_str: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primaries: Option<Primaries>,
+    #[serde(default)]
+    pub six_axis: bool,
+    #[serde(default)]
+    pub mode_signatures: Vec<ModeSignature>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ModeSignature {
+    pub name: String,
+    #[serde(default)]
+    pub codes: BTreeMap<String, u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ColorPreset {
+    pub name: String,
+    #[serde(default)]
+    pub adjust: ColorAdjust,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub six_axis: Option<[i32; 6]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness_percent: Option<i32>,
+}
+
+impl ColorPreset {
+    pub const fn neutral6() -> [i32; 6] {
+        [127, 127, 127, 127, 127, 127]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ProfileDef {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
+    #[serde(default)]
+    pub settings: BTreeMap<String, MonitorSettings>,
+}
+
+impl ProfileDef {
+    pub fn uses_hdr(&self) -> bool {
+        self.settings.values().any(|s| s.hdr == Some(true))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MonitorSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wcg: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdr_icc_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ddc: Option<BTreeMap<String, u32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AutoConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
+    #[serde(default = "default_switch_delay")]
+    pub switch_delay_seconds: u32,
+    #[serde(default = "default_return_delay")]
+    pub return_delay_seconds: u32,
+    #[serde(default)]
+    pub rules: Vec<AutoRule>,
+}
+
+fn default_switch_delay() -> u32 {
+    3
+}
+fn default_return_delay() -> u32 {
+    20
+}
+
+impl Default for AutoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            monitor: None,
+            default_profile: Some(PROFILE_DESKTOP.to_string()),
+            switch_delay_seconds: 3,
+            return_delay_seconds: 20,
+            rules: default_rules(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AutoRule {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub processes: Vec<String>,
+    #[serde(default)]
+    pub title_contains: Vec<String>,
+    #[serde(default)]
+    pub path_contains: Vec<String>,
+    #[serde(default)]
+    pub exclude_processes: Vec<String>,
+    /// Created by assigning an app: `Processes` holds just that file name.
+    #[serde(default)]
+    pub assigned: bool,
+    /// "Keep while running": no return to the default profile while the matched window is
+    /// open and not minimized.
+    #[serde(default)]
+    pub hold: bool,
+}
+
+impl AutoConfig {
+    /// The rule that counts for a window. Assigned apps go before the general rules,
+    /// wherever they stand in the file.
+    pub fn rule_for(&self, exe: &str, path: &str, title: &str) -> Option<&AutoRule> {
+        let find = |assigned: bool| {
+            self.rules
+                .iter()
+                .find(|r| r.assigned == assigned && r.matches(exe, path, title))
+        };
+        find(true).or_else(|| find(false))
+    }
+}
+
+impl AutoRule {
+    pub fn matches(&self, exe: &str, path: &str, title: &str) -> bool {
+        if self.processes.is_empty()
+            && self.title_contains.is_empty()
+            && self.path_contains.is_empty()
+        {
+            return false;
+        }
+        if self
+            .exclude_processes
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(exe))
+        {
+            return false;
+        }
+        if !self.processes.is_empty() && !self.processes.iter().any(|x| x.eq_ignore_ascii_case(exe))
+        {
+            return false;
+        }
+        if !self.title_contains.is_empty() {
+            let t_low = title.to_lowercase();
+            if !self
+                .title_contains
+                .iter()
+                .any(|x| t_low.contains(&x.to_lowercase()))
+            {
+                return false;
+            }
+        }
+        if !self.path_contains.is_empty() {
+            let p_low = path.to_lowercase();
+            if !self
+                .path_contains
+                .iter()
+                .any(|x| p_low.contains(&x.to_lowercase()))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct JellyfinConfig {
+    #[serde(default = "default_jellyfin_url")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_protected: Option<String>,
+    #[serde(default = "default_jellyfin_clients")]
+    pub clients: Vec<String>,
+    #[serde(default = "default_hdr_profile")]
+    pub hdr_profile: String,
+    #[serde(default = "default_sdr_profile")]
+    pub sdr_profile: String,
+}
+
+fn default_jellyfin_url() -> String {
+    "http://127.0.0.1:8096".to_string()
+}
+fn default_jellyfin_clients() -> Vec<String> {
+    vec![
+        "brave.exe".into(),
+        "chrome.exe".into(),
+        "msedge.exe".into(),
+        "firefox.exe".into(),
+        "JellyfinMediaPlayer.exe".into(),
+    ]
+}
+fn default_hdr_profile() -> String {
+    PROFILE_HDR.to_string()
+}
+fn default_sdr_profile() -> String {
+    PROFILE_DESKTOP.to_string()
+}
+
+impl Default for JellyfinConfig {
+    fn default() -> Self {
+        Self {
+            url: default_jellyfin_url(),
+            api_key_protected: None,
+            clients: default_jellyfin_clients(),
+            hdr_profile: default_hdr_profile(),
+            sdr_profile: default_sdr_profile(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AppState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_driver_version: Option<String>,
+    #[serde(default)]
+    pub auto_disabled: bool,
+    /// Set once the user switched the automatic on; it then wins over `Auto.Enabled`.
+    #[serde(default)]
+    pub auto_forced_on: bool,
+    /// GPU colour this program loaded last, by monitor key. Daemon, dashboard and command
+    /// line all load colours, and the matrix read from the driver says nothing of a ramp.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gpu_color: BTreeMap<String, ColorAdjust>,
+}
+
+impl AppState {
+    /// Whether the automatic runs. `Auto.Enabled` only counts until the switch was used.
+    pub fn auto_enabled(&self, cfg: &AppConfig) -> bool {
+        !self.auto_disabled && (self.auto_forced_on || cfg.auto.enabled)
+    }
+
+    /// The switch in dashboard, tray menu and hotkey.
+    pub fn set_auto_enabled(&mut self, on: bool) {
+        self.auto_disabled = !on;
+        self.auto_forced_on = on;
+    }
+}
+
+pub fn default_presets() -> Vec<ColorPreset> {
+    vec![
+        ColorPreset {
+            name: PRESET_NATURAL.into(),
+            adjust: ColorAdjust {
+                gamut: 0.4,
+                saturation: 1.1,
+                ..Default::default()
+            },
+            six_axis: Some(ColorPreset::neutral6()),
+            brightness_percent: None,
+        },
+        ColorPreset {
+            name: PRESET_VIVID.into(),
+            adjust: ColorAdjust {
+                gamut: 0.7,
+                saturation: 1.05,
+                ..Default::default()
+            },
+            six_axis: Some(ColorPreset::neutral6()),
+            brightness_percent: None,
+        },
+        ColorPreset {
+            name: PRESET_ACCURATE.into(),
+            adjust: ColorAdjust {
+                gamut: 0.0,
+                ..Default::default()
+            },
+            six_axis: Some(ColorPreset::neutral6()),
+            brightness_percent: None,
+        },
+        ColorPreset {
+            name: PRESET_NATIVE.into(),
+            adjust: ColorAdjust {
+                gamut: 1.0,
+                ..Default::default()
+            },
+            six_axis: Some(ColorPreset::neutral6()),
+            brightness_percent: None,
+        },
+    ]
+}
+
+pub fn default_rules() -> Vec<AutoRule> {
+    vec![
+        AutoRule {
+            name: RULE_PLAYERS.into(),
+            profile: PROFILE_HDR.into(),
+            processes: vec![
+                "vlc.exe",
+                "mpc-hc64.exe",
+                "mpc-hc.exe",
+                "mpc-be64.exe",
+                "PotPlayerMini64.exe",
+                "mpv.exe",
+                "Plex.exe",
+                "Kodi.exe",
+                "Video.UI.exe",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            ..Default::default()
+        },
+        AutoRule {
+            name: RULE_STREAMING.into(),
+            profile: PROFILE_HDR.into(),
+            processes: vec![
+                "brave.exe",
+                "chrome.exe",
+                "msedge.exe",
+                "firefox.exe",
+                "ApplicationFrameHost.exe",
+                "DisneyPlus.exe",
+                "Netflix.exe",
+                "PrimeVideo.exe",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            title_contains: vec![
+                "Disney+",
+                "Netflix",
+                "Prime Video",
+                "Apple TV",
+                "Crunchyroll",
+                "Paramount+",
+                "WOW TV",
+                "Joyn",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            ..Default::default()
+        },
+        AutoRule {
+            name: RULE_HDR_GAMES.into(),
+            profile: PROFILE_HDR.into(),
+            ..Default::default()
+        },
+        AutoRule {
+            name: RULE_GAMES.into(),
+            profile: PROFILE_VIVID.into(),
+            path_contains: vec![
+                r"\steamapps\common\",
+                r"\Riot Games\",
+                r"\Epic Games\",
+                r"\World of Warcraft\",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            exclude_processes: vec![
+                "wallpaper32.exe",
+                "wallpaper64.exe",
+                "steamwebhelper.exe",
+                "steam.exe",
+                "RiotClientServices.exe",
+                "RiotClientUx.exe",
+                "RiotClientUxRender.exe",
+                "EpicGamesLauncher.exe",
+                "EpicWebHelper.exe",
+                "Battle.net.exe",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            ..Default::default()
+        },
+    ]
+}
+
+impl AppConfig {
+    /// Creates a generic default configuration using discovered monitors (no hardcoded private paths).
+    pub fn default_with_monitors(discovered: Vec<MonitorDef>) -> Self {
+        let primary_key = discovered.first().map(|m| m.key.clone());
+
+        let mut desktop_settings = BTreeMap::new();
+        let mut vivid_settings = BTreeMap::new();
+        let mut hdr_settings = BTreeMap::new();
+
+        for (idx, m) in discovered.iter().enumerate() {
+            desktop_settings.insert(
+                m.key.clone(),
+                MonitorSettings {
+                    hdr: Some(false),
+                    wcg: Some(false),
+                    sdr_icc_profile: Some("sRGB Color Space Profile.icm".into()),
+                    color_preset: Some(PRESET_NATURAL.into()),
+                    ddc: None,
+                },
+            );
+            vivid_settings.insert(
+                m.key.clone(),
+                MonitorSettings {
+                    hdr: Some(false),
+                    wcg: Some(false),
+                    sdr_icc_profile: Some("sRGB Color Space Profile.icm".into()),
+                    color_preset: Some(if idx == 0 {
+                        PRESET_VIVID.into()
+                    } else {
+                        PRESET_NATURAL.into()
+                    }),
+                    ddc: None,
+                },
+            );
+            hdr_settings.insert(
+                m.key.clone(),
+                if idx == 0 {
+                    MonitorSettings {
+                        hdr: Some(true),
+                        ..Default::default()
+                    }
+                } else {
+                    MonitorSettings {
+                        hdr: Some(false),
+                        wcg: Some(false),
+                        color_preset: Some(PRESET_NATURAL.into()),
+                        ..Default::default()
+                    }
+                },
+            );
+        }
+
+        Self {
+            version: CURRENT_VERSION,
+            dither: true,
+            check_interval_seconds: 120,
+            monitors: discovered,
+            profiles: vec![
+                ProfileDef {
+                    name: PROFILE_DESKTOP.into(),
+                    hotkey: Some("Ctrl+Alt+F1".into()),
+                    settings: desktop_settings,
+                },
+                ProfileDef {
+                    name: PROFILE_VIVID.into(),
+                    hotkey: Some("Ctrl+Alt+F3".into()),
+                    settings: vivid_settings,
+                },
+                ProfileDef {
+                    name: PROFILE_HDR.into(),
+                    hotkey: Some("Ctrl+Alt+F2".into()),
+                    settings: hdr_settings,
+                },
+            ],
+            color_presets: default_presets(),
+            auto: AutoConfig {
+                enabled: true,
+                monitor: primary_key,
+                default_profile: Some(PROFILE_DESKTOP.into()),
+                switch_delay_seconds: 3,
+                return_delay_seconds: 20,
+                rules: default_rules(),
+            },
+            jellyfin: JellyfinConfig::default(),
+            english_names: true,
+        }
+    }
+
+    /// Old default names still work, for shortcuts and scripts that pass them.
+    pub fn find_preset(&self, name: &str) -> Option<&ColorPreset> {
+        let find = |name: &str| {
+            self.color_presets
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name))
+        };
+        find(name).or_else(|| find(successor(&OLD_PRESETS, name)?))
+    }
+
+    /// Old default names still work, for shortcuts and scripts that pass them.
+    pub fn find_profile(&self, name: &str) -> Option<&ProfileDef> {
+        let find = |name: &str| self.profiles.iter().find(|p| p.name == name);
+        find(name).or_else(|| find(successor(&OLD_PROFILES, name)?))
+    }
+
+    /// The name of the profile a reference means, or the reference itself if there is no
+    /// such profile. For showing it; to act on it, use `find_profile`.
+    pub fn profile_name(&self, reference: &str) -> String {
+        self.find_profile(reference)
+            .map_or_else(|| reference.to_string(), |p| p.name.clone())
+    }
+
+    /// Renames the German default names and everything that refers to them. A name that was
+    /// changed by the user, or whose English successor is already taken, stays. Returns
+    /// whether anything changed.
+    fn rename_german_defaults(&mut self) -> bool {
+        let mut changed = false;
+        for (old, new) in OLD_PROFILES {
+            if self.profiles.iter().any(|p| p.name == new) {
+                continue;
+            }
+            let Some(profile) = self.profiles.iter_mut().find(|p| p.name == old) else {
+                continue;
+            };
+            profile.name = new.into();
+            let references = [
+                self.auto.default_profile.as_mut(),
+                Some(&mut self.jellyfin.hdr_profile),
+                Some(&mut self.jellyfin.sdr_profile),
+            ];
+            let rules = self.auto.rules.iter_mut().map(|r| &mut r.profile);
+            for name in references.into_iter().flatten().chain(rules) {
+                if name == old {
+                    *name = new.into();
+                }
+            }
+            changed = true;
+        }
+        for (old, new) in OLD_PRESETS {
+            if self
+                .color_presets
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(new))
+            {
+                continue;
+            }
+            match self.color_presets.iter().position(|p| p.name == old) {
+                Some(i) => {
+                    self.color_presets[i].name = new.into();
+                    changed = true;
+                }
+                // An empty list is filled with the defaults, which carry the new names.
+                None if self.color_presets.is_empty() => {}
+                None => continue,
+            }
+            let settings = self
+                .profiles
+                .iter_mut()
+                .flat_map(|p| p.settings.values_mut());
+            for name in settings.filter_map(|s| s.color_preset.as_mut()) {
+                if name.eq_ignore_ascii_case(old) {
+                    *name = new.into();
+                    changed = true;
+                }
+            }
+        }
+        for (old, new) in OLD_RULES {
+            if self.auto.rules.iter().any(|r| r.name == new) {
+                continue;
+            }
+            if let Some(rule) = self.auto.rules.iter_mut().find(|r| r.name == old) {
+                rule.name = new.into();
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub dir: PathBuf,
+}
+
+impl AppPaths {
+    pub fn from_override(override_dir: Option<&Path>) -> Self {
+        let dir = if let Some(d) = override_dir {
+            d.to_path_buf()
+        } else {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
+        Self { dir }
+    }
+
+    pub fn config(&self) -> PathBuf {
+        self.dir.join("config.json")
+    }
+    pub fn state(&self) -> PathBuf {
+        self.dir.join("state.json")
+    }
+    pub fn log(&self) -> PathBuf {
+        self.dir.join("log.txt")
+    }
+    pub fn learn_log(&self) -> PathBuf {
+        self.dir.join("lern-scans.txt")
+    }
+
+    /// Reads config.json, creating or migrating it if needed. `Err` means that an existing
+    /// file could not be used: it stays as it is, and the message says why.
+    pub fn load_config(&self, discovered_monitors: Vec<MonitorDef>) -> Result<AppConfig, String> {
+        let bytes = match fs::read(self.config()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let def = AppConfig::default_with_monitors(discovered_monitors);
+                let _ = self.save_config(&def);
+                return Ok(def);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "config.json cannot be read and stays unchanged: {e}"
+                ))
+            }
+        };
+        let cfg: AppConfig = match parse_json(&bytes) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let copy = match self.backup("config.broken", &bytes) {
+                    Ok(name) => format!("copy: {name}"),
+                    Err(why) => why,
+                };
+                return Err(format!(
+                    "config.json is invalid and stays unchanged ({copy}). \
+                     Repair or delete it. {e}"
+                ));
+            }
+        };
+        let mut cfg = if cfg.version >= CURRENT_VERSION {
+            self.in_english(cfg)
+        } else {
+            // Backup older config version before migrating
+            self.backup(&format!("config.v{}", cfg.version), &bytes)
+                .map_err(|why| format!("config.json stays unchanged. {why}"))?;
+            let cfg = if cfg.version == 4 {
+                let mut cfg = cfg;
+                migrate_v4(&mut cfg);
+                cfg
+            } else {
+                AppConfig::default_with_monitors(discovered_monitors)
+            };
+            let _ = self.save_config(&cfg);
+            cfg
+        };
+        if cfg.color_presets.is_empty() {
+            cfg.color_presets = default_presets();
+        }
+        self.rename_active_profile(&cfg);
+        Ok(cfg)
+    }
+
+    /// Renames the German default names of a config that was never renamed, and marks it.
+    /// If the file cannot be replaced, the new names still hold in this process, so that
+    /// they match state.json.
+    fn in_english(&self, mut cfg: AppConfig) -> AppConfig {
+        if cfg.english_names {
+            return cfg;
+        }
+        cfg.rename_german_defaults();
+        cfg.english_names = true;
+        if let Err(e) = self.save_config(&cfg) {
+            log_msg(&format!("config.json was not updated: {e}"));
+        }
+        cfg
+    }
+
+    /// Lets state.json follow a renamed profile. Only a readable state file is touched, so
+    /// a locked one is renamed on a later load.
+    fn rename_active_profile(&self, cfg: &AppConfig) {
+        let renamed = |st: &AppState| {
+            let current = st.active_profile.as_deref()?;
+            let profile = cfg
+                .find_profile(current)
+                .or_else(|| cfg.find_profile(&rename_v4_profile(current)))?;
+            (profile.name != current).then(|| profile.name.clone())
+        };
+        let Some(mut st) = self.read_state().filter(|st| renamed(st).is_some()) else {
+            return;
+        };
+        if let Err(e) = self.update_state(&mut st, |s| {
+            if let Some(new) = renamed(s) {
+                s.active_profile = Some(new);
+            }
+        }) {
+            log_msg(&format!("state.json keeps the old profile name: {e}"));
+        }
+    }
+
+    /// config.json as it is now, as the base of a change. `Ok(None)` if there is no file.
+    /// `Err` means that there is one that cannot be used as it is, so nothing may be
+    /// written over it; `load_config` is the one that migrates and copies.
+    pub fn current_config(&self) -> Result<Option<AppConfig>, String> {
+        let bytes = match retry(|| fs::read(self.config())) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "config.json cannot be read and stays unchanged: {e}"
+                ))
+            }
+        };
+        let mut cfg: AppConfig = parse_json(&bytes).map_err(|e| {
+            format!("config.json is invalid and stays unchanged. Repair or delete it. {e}")
+        })?;
+        if cfg.version < CURRENT_VERSION {
+            return Err(
+                "config.json has an older format and stays unchanged. Restart Colorway.".into(),
+            );
+        }
+        // The file may still be German, if it could not be replaced on load.
+        if !cfg.english_names {
+            cfg.rename_german_defaults();
+            cfg.english_names = true;
+        }
+        if cfg.color_presets.is_empty() {
+            cfg.color_presets = default_presets();
+        }
+        Ok(Some(cfg))
+    }
+
+    pub fn save_config(&self, cfg: &AppConfig) -> Result<(), String> {
+        let json =
+            serde_json::to_string_pretty(cfg).map_err(|e| format!("JSON serialize error: {e}"))?;
+        if let Some((mut old, bytes)) =
+            self.keep_unusable::<AppConfig>(&self.config(), "config.broken")?
+        {
+            // Whoever first writes over the German names keeps a copy of them.
+            let german = old.version >= CURRENT_VERSION && !old.english_names;
+            if german && old.rename_german_defaults() {
+                let copy = self.backup("config.german-names", &bytes)?;
+                log_msg(&format!("config.json with the German names kept as {copy}"));
+            }
+        }
+        atomic_write(&self.config(), json.as_bytes())
+    }
+
+    /// Call before overwriting `path`: a file that cannot be read stays, and one that
+    /// cannot be parsed is copied first. Returns what a usable file holds.
+    fn keep_unusable<T: DeserializeOwned>(
+        &self,
+        path: &Path,
+        stem: &str,
+    ) -> Result<Option<(T, Vec<u8>)>, String> {
+        match fs::read(path) {
+            Ok(old) => match parse_json::<T>(&old) {
+                Ok(parsed) => Ok(Some((parsed, old))),
+                Err(e) => {
+                    let name = self.backup(stem, &old)?;
+                    log_msg(&format!("Invalid file backed up as {name}: {e}"));
+                    Ok(None)
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{path:?} cannot be read, not overwritten: {e}")),
+        }
+    }
+
+    /// Saves `bytes` as `<stem>.json`, else `<stem>-2.json` and so on, and returns the name.
+    /// Never overwrites; a file that already holds exactly these bytes counts as the copy.
+    fn backup(&self, stem: &str, bytes: &[u8]) -> Result<String, String> {
+        for n in 1..1000 {
+            let name = match n {
+                1 => format!("{stem}.json"),
+                _ => format!("{stem}-{n}.json"),
+            };
+            let path = self.dir.join(&name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(bytes) {
+                        drop(f);
+                        let _ = fs::remove_file(&path);
+                        return Err(format!("Backup {name} failed: {e}"));
+                    }
+                    return Ok(name);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if fs::read(&path).is_ok_and(|old| old == bytes) {
+                        return Ok(name);
+                    }
+                }
+                Err(e) => return Err(format!("Backup {name} failed: {e}")),
+            }
+        }
+        Err(format!("Backup {stem} failed: no free name"))
+    }
+
+    pub fn load_state(&self) -> AppState {
+        self.read_state().unwrap_or_default()
+    }
+
+    pub fn read_state(&self) -> Option<AppState> {
+        parse_json(&fs::read(self.state()).ok()?).ok()
+    }
+
+    /// Daemon and dashboard share state.json: apply `change` to the file's current content,
+    /// so that neither writes back a stale copy of what the other one changed.
+    pub fn update_state(
+        &self,
+        st: &mut AppState,
+        change: impl FnOnce(&mut AppState),
+    ) -> Result<(), String> {
+        let read = retry(|| fs::read(self.state()));
+        if let Some(current) = read.as_ref().ok().and_then(|b| parse_json(b).ok()) {
+            *st = current;
+        }
+        change(st);
+        match read {
+            // What this process remembers may be older than the file: leave the file alone.
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Err(format!("read {:?}: {e}", self.state()))
+            }
+            _ => self.save_state(st),
+        }
+    }
+
+    pub fn save_state(&self, st: &AppState) -> Result<(), String> {
+        let json =
+            serde_json::to_string_pretty(st).map_err(|e| format!("JSON serialize error: {e}"))?;
+        self.keep_unusable::<AppState>(&self.state(), "state.broken")?;
+        atomic_write(&self.state(), json.as_bytes())
+    }
+}
+
+fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())
+}
+
+/// Version 4 names, mapped to the German names of version 5.
+fn rename_v4_profile(name: &str) -> String {
+    match name {
+        "Desktop (genau, sRGB)" => PROFILE_DESKTOP.to_string(),
+        "Spiel (lebendig, SDR)" => OLD_PROFILE_VIVID.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn migrate_v4(cfg: &mut AppConfig) {
+    if cfg.color_presets.is_empty() {
+        cfg.color_presets = default_presets();
+    }
+    for p in &mut cfg.profiles {
+        p.name = rename_v4_profile(&p.name);
+        for s in p.settings.values_mut() {
+            if s.hdr != Some(true) && s.color_preset.is_none() {
+                s.color_preset = Some(if p.name == OLD_PROFILE_VIVID {
+                    PRESET_VIVID.into()
+                } else {
+                    PRESET_NATURAL.into()
+                });
+            }
+        }
+    }
+    if let Some(ref mut dp) = cfg.auto.default_profile {
+        *dp = rename_v4_profile(dp);
+    }
+    for r in &mut cfg.auto.rules {
+        r.profile = rename_v4_profile(&r.profile);
+    }
+    cfg.jellyfin.hdr_profile = rename_v4_profile(&cfg.jellyfin.hdr_profile);
+    cfg.jellyfin.sdr_profile = rename_v4_profile(&cfg.jellyfin.sdr_profile);
+    cfg.rename_german_defaults();
+    cfg.english_names = true;
+    cfg.version = CURRENT_VERSION;
+}
+
+/// Another process that replaces or scans a file blocks it for a moment: try for 200 ms.
+fn retry<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 0..10 {
+        match op() {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done => return done,
+        }
+    }
+    op()
+}
+
+/// Replaces `path` as a whole. On failure the old file stays.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    // Daemon, dashboard and command line write at the same time: one temp file each.
+    static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+    let result = fs::write(&tmp, bytes)
+        .map_err(|e| format!("write {tmp:?}: {e}"))
+        .and_then(|()| {
+            retry(|| fs::rename(&tmp, path)).map_err(|e| format!("replace {path:?}: {e}"))
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn init_log(paths: &AppPaths) {
+    let _ = LOG_PATH.set(paths.log());
+}
+
+pub fn log_msg(msg: &str) {
+    let lock = LOG_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().ok();
+    let Some(path) = LOG_PATH.get() else { return };
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            let old = path.with_file_name("log.old.txt");
+            let _ = fs::remove_file(&old);
+            let _ = fs::rename(path, old);
+        }
+    }
+    let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+    let line = format!("{ts}  {msg}\r\n");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_legacy_v5_json_ignoring_deprecated_fields() {
+        let sample = r#"{
+            "Version": 5,
+            "NovideoPath": "C:\\example\\novideo_srgb.exe",
+            "UseNovideo": false,
+            "Dither": true,
+            "CheckIntervalSeconds": 120,
+            "Monitors": [
+                { "Key": "m1", "Name": "TestMon", "Match": "TST1234", "SixAxis": true }
+            ],
+            "Profiles": [
+                {
+                    "Name": "Desktop",
+                    "Hotkey": "Ctrl+Alt+F1",
+                    "Settings": {
+                        "m1": { "Hdr": false, "Wcg": false, "NovideoClamp": true, "ColorPreset": "Genau", "Ddc": { "0x10": 140 } }
+                    }
+                }
+            ],
+            "ColorPresets": [
+                {
+                    "Name": "Genau",
+                    "Adjust": { "Gamut": 0, "Saturation": 1, "NeedsLut": false },
+                    "SixAxis": [127, 127, 127, 127, 127, 127]
+                }
+            ],
+            "Auto": { "Enabled": true, "Monitor": "m1", "DefaultProfile": "Desktop", "Rules": [] },
+            "Jellyfin": { "Url": "http://127.0.0.1:8096" }
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(sample).unwrap();
+        assert_eq!(cfg.version, 5);
+        assert_eq!(cfg.monitors.len(), 1);
+        assert_eq!(cfg.monitors[0].match_str, "TST1234");
+        let reserialized = serde_json::to_string(&cfg).unwrap();
+        assert!(!reserialized.contains("NeedsLut"));
+        assert!(!reserialized.contains("NovideoPath"));
+    }
+
+    fn temp_paths(name: &str) -> AppPaths {
+        let dir = std::env::temp_dir().join(format!("mp-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        AppPaths { dir }
+    }
+
+    #[test]
+    fn switch_wins_over_auto_enabled_and_survives_a_restart() {
+        let paths = temp_paths("switch");
+        let mut cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        cfg.auto.enabled = false;
+        let mut st = AppState::default();
+        assert!(!st.auto_enabled(&cfg));
+
+        for on in [true, false, true] {
+            paths
+                .update_state(&mut st, |s| s.set_auto_enabled(on))
+                .unwrap();
+            assert_eq!(paths.load_state().auto_enabled(&cfg), on);
+        }
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn existing_state_files_keep_their_meaning() {
+        let mut cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        let off: AppState = serde_json::from_str(r#"{ "AutoDisabled": true }"#).unwrap();
+        let untouched: AppState = serde_json::from_str(r#"{ "AutoDisabled": false }"#).unwrap();
+        assert!(!off.auto_enabled(&cfg));
+        assert!(untouched.auto_enabled(&cfg));
+        cfg.auto.enabled = false;
+        assert!(!off.auto_enabled(&cfg));
+        assert!(!untouched.auto_enabled(&cfg));
+    }
+
+    #[test]
+    fn a_stale_copy_does_not_undo_the_switch() {
+        let paths = temp_paths("stale");
+        let mut dashboard = AppState::default();
+        let mut daemon = AppState::default();
+        paths
+            .update_state(&mut daemon, |s| s.set_auto_enabled(false))
+            .unwrap();
+        paths
+            .update_state(&mut dashboard, |s| {
+                s.active_profile = Some("Desktop".into())
+            })
+            .unwrap();
+        let saved = paths.load_state();
+        assert!(saved.auto_disabled);
+        assert_eq!(saved.active_profile.as_deref(), Some("Desktop"));
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    fn write_file(paths: &AppPaths, name: &str, bytes: &[u8]) {
+        fs::create_dir_all(&paths.dir).unwrap();
+        fs::write(paths.dir.join(name), bytes).unwrap();
+    }
+
+    fn read_file(paths: &AppPaths, name: &str) -> Vec<u8> {
+        fs::read(paths.dir.join(name)).unwrap_or_default()
+    }
+
+    /// Opens a file so that nobody else can read or write it, like a locking program would.
+    fn lock_file(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_broken_config_stays_and_is_copied_once() {
+        // The second one is Latin-1, as an old editor would save it.
+        let latin1: Vec<u8> = [&b"{\"a\":\""[..], &[0xFC], b"\"}"].concat();
+        for (name, broken) in [("syntax", &b"{ \"Version\": 5,"[..]), ("latin1", &latin1)] {
+            let paths = temp_paths(name);
+            write_file(&paths, "config.json", broken);
+            for _ in 0..2 {
+                let _ = paths.load_config(Vec::new());
+            }
+            assert_eq!(read_file(&paths, "config.json"), broken);
+            assert_eq!(read_file(&paths, "config.broken.json"), broken);
+            assert!(!paths.dir.join("config.broken-2.json").exists());
+            let _ = fs::remove_dir_all(&paths.dir);
+        }
+    }
+
+    #[test]
+    fn saving_over_a_broken_config_copies_it_and_keeps_older_copies() {
+        let paths = temp_paths("save-broken");
+        write_file(&paths, "config.broken.json", b"older copy");
+        write_file(&paths, "config.json", b"{ typo");
+        paths
+            .save_config(&AppConfig::default_with_monitors(Vec::new()))
+            .unwrap();
+        assert_eq!(read_file(&paths, "config.broken.json"), b"older copy");
+        assert_eq!(read_file(&paths, "config.broken-2.json"), b"{ typo");
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_locked_config_is_not_written() {
+        let paths = temp_paths("locked");
+        write_file(&paths, "config.json", b"{ \"Dither\": false }");
+        let lock = lock_file(&paths.config());
+        let _ = paths.load_config(Vec::new());
+        assert!(paths
+            .save_config(&AppConfig::default_with_monitors(Vec::new()))
+            .is_err());
+        drop(lock);
+        assert_eq!(read_file(&paths, "config.json"), b"{ \"Dither\": false }");
+        assert!(!paths.dir.join("config.broken.json").exists());
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_missing_config_is_created_and_an_old_backup_is_kept() {
+        let paths = temp_paths("versions");
+        let _ = paths.load_config(Vec::new());
+        assert!(paths.config().exists());
+
+        write_file(&paths, "config.v4.json", b"first migration");
+        write_file(&paths, "config.json", b"{ \"Version\": 4 }");
+        let _ = paths.load_config(Vec::new());
+        assert_eq!(read_file(&paths, "config.v4.json"), b"first migration");
+        assert_eq!(read_file(&paths, "config.v4-2.json"), b"{ \"Version\": 4 }");
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_broken_state_is_copied_before_it_is_written() {
+        let paths = temp_paths("state-broken");
+        write_file(&paths, "state.json", b"{ \"AutoDisabled\": tru");
+        let mut st = paths.load_state();
+        paths
+            .update_state(&mut st, |s| s.set_auto_enabled(true))
+            .unwrap();
+        assert_eq!(
+            read_file(&paths, "state.broken.json"),
+            b"{ \"AutoDisabled\": tru"
+        );
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_state_that_could_not_be_read_is_not_overwritten() {
+        let paths = temp_paths("state-unread");
+        write_file(&paths, "state.json", b"{ \"AutoDisabled\": true }");
+        let mut lock = Some(lock_file(&paths.state()));
+        let mut st = AppState::default();
+        // The block ends right after the read: writing would work again.
+        let result = paths.update_state(&mut st, |_| drop(lock.take()));
+        assert!(result.is_err());
+        assert_eq!(
+            read_file(&paths, "state.json"),
+            b"{ \"AutoDisabled\": true }"
+        );
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_locked_state_is_not_written() {
+        let paths = temp_paths("state-locked");
+        write_file(&paths, "state.json", b"{ \"AutoDisabled\": true }");
+        let lock = lock_file(&paths.state());
+        let mut st = paths.load_state();
+        assert!(paths
+            .update_state(&mut st, |s| s.active_profile = Some("Desktop".into()))
+            .is_err());
+        // The change still counts for this process.
+        assert_eq!(st.active_profile.as_deref(), Some("Desktop"));
+        drop(lock);
+        assert_eq!(
+            read_file(&paths, "state.json"),
+            b"{ \"AutoDisabled\": true }"
+        );
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    /// Others may read and write, but nobody can rename over the file.
+    fn pin_file(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_WRITE)
+            .open(path)
+            .unwrap()
+    }
+
+    fn file_names(paths: &AppPaths) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&paths.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn writing_uses_its_own_temp_file() {
+        let paths = temp_paths("tmp-name");
+        write_file(&paths, "state.tmp", b"half written by another process");
+        atomic_write(&paths.state(), b"{}").unwrap();
+        assert_eq!(
+            read_file(&paths, "state.tmp"),
+            b"half written by another process"
+        );
+        assert_eq!(file_names(&paths), ["state.json", "state.tmp"]);
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_replaced_keeps_its_content() {
+        let paths = temp_paths("pinned");
+        write_file(&paths, "state.json", b"old");
+        let pin = pin_file(&paths.state());
+        assert!(atomic_write(&paths.state(), b"new").is_err());
+        drop(pin);
+        assert_eq!(read_file(&paths, "state.json"), b"old");
+        assert_eq!(file_names(&paths), ["state.json"]);
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_short_block_is_waited_out() {
+        let paths = temp_paths("short-block");
+        write_file(&paths, "state.json", b"old");
+        let pin = pin_file(&paths.state());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(pin);
+        });
+        atomic_write(&paths.state(), b"new").unwrap();
+        release.join().unwrap();
+        assert_eq!(read_file(&paths, "state.json"), b"new");
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn parallel_writers_never_leave_a_half_file() {
+        let paths = temp_paths("parallel");
+        let variants: Vec<Vec<u8>> = (1..=4).map(|n| vec![b'0' + n; n as usize * 5000]).collect();
+        write_file(&paths, "state.json", &variants[0]);
+        std::thread::scope(|scope| {
+            for content in &variants {
+                let paths = &paths;
+                let variants = &variants;
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        atomic_write(&paths.state(), content).unwrap();
+                        if let Ok(seen) = fs::read(paths.state()) {
+                            assert!(variants.contains(&seen), "{} bytes", seen.len());
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(file_names(&paths), ["state.json"]);
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn rule_matching_respects_excludes_and_case() {
+        let r = AutoRule {
+            name: "Games".into(),
+            profile: PROFILE_VIVID.into(),
+            path_contains: vec![r"\steamapps\common\".into()],
+            exclude_processes: vec!["wallpaper64.exe".into()],
+            ..Default::default()
+        };
+        assert!(r.matches("ck3.exe", r"D:\Steam\steamapps\common\CK3\ck3.exe", "CK3"));
+        assert!(!r.matches(
+            "Wallpaper64.exe",
+            r"D:\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe",
+            ""
+        ));
+    }
+
+    /// An invented version 5 config as the German release wrote it, plus entries of its own.
+    const GERMAN_V5: &str = r#"{
+        "Version": 5,
+        "Monitors": [{ "Key": "a", "Name": "Monitor A", "Match": "AAA0001" }],
+        "Profiles": [
+            { "Name": "Desktop", "Hotkey": "Strg+Alt+F1",
+              "Settings": { "a": { "Hdr": false, "ColorPreset": "Natürlich+" } } },
+            { "Name": "Spiel (SDR)", "Hotkey": "Strg+Alt+F3",
+              "Settings": { "a": { "ColorPreset": "Kräftig" }, "b": { "ColorPreset": "Genau" } } },
+            { "Name": "Film/Serie und HDR-Spiel (HDR)", "Hotkey": "Strg+Alt+F2",
+              "Settings": { "a": { "Hdr": true }, "b": { "ColorPreset": "Nativ" } } },
+            { "Name": "Mein Kino", "Settings": { "a": { "ColorPreset": "Mein Look" } } }
+        ],
+        "ColorPresets": [
+            { "Name": "Natürlich+" }, { "Name": "Kräftig" }, { "Name": "Genau" },
+            { "Name": "Nativ" }, { "Name": "Mein Look" }
+        ],
+        "Auto": { "DefaultProfile": "Spiel (SDR)", "Rules": [
+            { "Name": "Videoplayer", "Profile": "Film/Serie und HDR-Spiel (HDR)" },
+            { "Name": "Streaming (Browser und Store-Apps)", "Profile": "Film/Serie und HDR-Spiel (HDR)" },
+            { "Name": "Spiele mit HDR", "Profile": "Film/Serie und HDR-Spiel (HDR)" },
+            { "Name": "Spiele", "Profile": "Spiel (SDR)" },
+            { "Name": "Meine Regel", "Profile": "Mein Kino" }
+        ] },
+        "Jellyfin": { "HdrProfile": "Film/Serie und HDR-Spiel (HDR)", "SdrProfile": "Spiel (SDR)" }
+    }"#;
+
+    const GERMAN_STATE: &str = r#"{ "ActiveProfile": "Film/Serie und HDR-Spiel (HDR)" }"#;
+
+    fn german_install(name: &str) -> AppPaths {
+        let paths = temp_paths(name);
+        write_file(&paths, "config.json", GERMAN_V5.as_bytes());
+        write_file(&paths, "state.json", GERMAN_STATE.as_bytes());
+        paths
+    }
+
+    fn profile_names(cfg: &AppConfig) -> Vec<&str> {
+        cfg.profiles.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    fn preset_names(cfg: &AppConfig) -> Vec<&str> {
+        cfg.color_presets.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    fn assigned<'a>(cfg: &'a AppConfig, profile: usize, monitor: &str) -> Option<&'a str> {
+        cfg.profiles[profile].settings[monitor]
+            .color_preset
+            .as_deref()
+    }
+
+    #[test]
+    fn german_default_names_become_english_everywhere() {
+        let paths = german_install("lang");
+        let cfg = paths.load_config(Vec::new()).unwrap();
+        let hdr = "Movies & HDR games (HDR)";
+
+        assert_eq!(
+            profile_names(&cfg),
+            ["Desktop", "Game (SDR)", hdr, "Mein Kino"]
+        );
+        assert_eq!(
+            preset_names(&cfg),
+            ["Natural+", "Vivid", "Accurate", "Native", "Mein Look"]
+        );
+        assert_eq!(assigned(&cfg, 0, "a"), Some("Natural+"));
+        assert_eq!(assigned(&cfg, 1, "a"), Some("Vivid"));
+        assert_eq!(assigned(&cfg, 1, "b"), Some("Accurate"));
+        assert_eq!(assigned(&cfg, 2, "b"), Some("Native"));
+        assert_eq!(assigned(&cfg, 3, "a"), Some("Mein Look"));
+        assert_eq!(cfg.profiles[1].hotkey.as_deref(), Some("Strg+Alt+F3"));
+        assert_eq!(cfg.auto.default_profile.as_deref(), Some("Game (SDR)"));
+        let rules: Vec<(&str, &str)> = cfg
+            .auto
+            .rules
+            .iter()
+            .map(|r| (r.name.as_str(), r.profile.as_str()))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                ("Video players", hdr),
+                ("Streaming (browser and Store apps)", hdr),
+                ("HDR games", hdr),
+                ("Games", "Game (SDR)"),
+                ("Meine Regel", "Mein Kino"),
+            ]
+        );
+        assert_eq!(cfg.jellyfin.hdr_profile, hdr);
+        assert_eq!(cfg.jellyfin.sdr_profile, "Game (SDR)");
+        assert_eq!(paths.load_state().active_profile.as_deref(), Some(hdr));
+
+        // The file holds the same, and the original was copied first.
+        let saved: AppConfig = parse_json(&read_file(&paths, "config.json")).unwrap();
+        assert_eq!(profile_names(&saved), profile_names(&cfg));
+        assert_eq!(
+            read_file(&paths, "config.german-names.json"),
+            GERMAN_V5.as_bytes()
+        );
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn german_names_are_renamed_only_once() {
+        let paths = german_install("lang-once");
+        paths.load_config(Vec::new()).unwrap();
+        let config = read_file(&paths, "config.json");
+        let state = read_file(&paths, "state.json");
+        let files = file_names(&paths);
+
+        paths.load_config(Vec::new()).unwrap();
+        assert_eq!(read_file(&paths, "config.json"), config);
+        assert_eq!(read_file(&paths, "state.json"), state);
+        assert_eq!(file_names(&paths), files);
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn an_english_name_that_is_taken_is_not_merged() {
+        let paths = temp_paths("lang-taken");
+        let both = r#"{
+            "Profiles": [
+                { "Name": "Spiel (SDR)", "Settings": { "a": { "ColorPreset": "Genau" } } },
+                { "Name": "Game (SDR)" }
+            ],
+            "ColorPresets": [{ "Name": "Genau" }, { "Name": "accurate" }],
+            "Auto": { "DefaultProfile": "Spiel (SDR)" }
+        }"#;
+        let state = r#"{ "ActiveProfile": "Spiel (SDR)" }"#;
+        write_file(&paths, "config.json", both.as_bytes());
+        write_file(&paths, "state.json", state.as_bytes());
+        let cfg = paths.load_config(Vec::new()).unwrap();
+
+        assert_eq!(profile_names(&cfg), ["Spiel (SDR)", "Game (SDR)"]);
+        assert_eq!(preset_names(&cfg), ["Genau", "accurate"]);
+        assert_eq!(assigned(&cfg, 0, "a"), Some("Genau"));
+        assert_eq!(cfg.auto.default_profile.as_deref(), Some("Spiel (SDR)"));
+        assert_eq!(read_file(&paths, "state.json"), state.as_bytes());
+        // Only the marker was added, so there is no copy.
+        assert_eq!(file_names(&paths), ["config.json", "state.json"]);
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn names_that_are_not_exactly_the_old_defaults_stay() {
+        let paths = temp_paths("lang-own");
+        let own = r#"{
+            "Profiles": [{ "Name": "Spiel (SDR) 2" }, { "Name": "spiel (sdr)" }],
+            "ColorPresets": [{ "Name": "genau" }, { "Name": "Nativ " }]
+        }"#;
+        write_file(&paths, "config.json", own.as_bytes());
+        let cfg = paths.load_config(Vec::new()).unwrap();
+        assert_eq!(profile_names(&cfg), ["Spiel (SDR) 2", "spiel (sdr)"]);
+        assert_eq!(preset_names(&cfg), ["genau", "Nativ "]);
+        assert_eq!(file_names(&paths), ["config.json"]);
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn without_a_preset_list_the_references_follow_the_defaults() {
+        let paths = temp_paths("lang-no-presets");
+        write_file(
+            &paths,
+            "config.json",
+            r#"{ "Profiles": [{ "Name": "Desktop",
+                 "Settings": { "a": { "ColorPreset": "Natürlich+" } } }] }"#
+                .as_bytes(),
+        );
+        let cfg = paths.load_config(Vec::new()).unwrap();
+        assert_eq!(assigned(&cfg, 0, "a"), Some("Natural+"));
+        assert!(cfg.find_preset("Natural+").is_some());
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_replaced_still_uses_the_english_names() {
+        let hdr = "Movies & HDR games (HDR)";
+        // state.json still German, or already renamed by another process.
+        let english_state = format!("{{ \"ActiveProfile\": \"{hdr}\" }}");
+        for (name, state) in [
+            ("lang-pinned", GERMAN_STATE),
+            ("lang-pinned-state", english_state.as_str()),
+        ] {
+            let paths = german_install(name);
+            write_file(&paths, "state.json", state.as_bytes());
+            let pin = pin_file(&paths.config());
+            let cfg = paths.load_config(Vec::new()).unwrap();
+            drop(pin);
+
+            assert_eq!(cfg.profiles[1].name, "Game (SDR)");
+            assert_eq!(assigned(&cfg, 1, "a"), Some("Vivid"));
+            let active = paths.load_state().active_profile.unwrap();
+            assert_eq!(
+                cfg.find_profile(&active).map(|p| p.name.as_str()),
+                Some(hdr)
+            );
+            assert_eq!(read_file(&paths, "config.json"), GERMAN_V5.as_bytes());
+            let _ = fs::remove_dir_all(&paths.dir);
+        }
+    }
+
+    #[test]
+    fn whoever_first_writes_over_the_german_file_copies_it() {
+        let paths = german_install("lang-first-write");
+        paths
+            .save_config(&AppConfig::default_with_monitors(Vec::new()))
+            .unwrap();
+        assert_eq!(
+            read_file(&paths, "config.german-names.json"),
+            GERMAN_V5.as_bytes()
+        );
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_change_on_a_german_file_is_based_on_the_english_names() {
+        let paths = german_install("lang-current");
+        let cfg = paths.current_config().unwrap().unwrap();
+        assert!(cfg.english_names);
+        assert_eq!(cfg.profiles[1].name, "Game (SDR)");
+        // Reading alone writes nothing.
+        assert_eq!(read_file(&paths, "config.json"), GERMAN_V5.as_bytes());
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    fn named_preset(name: &str) -> ColorPreset {
+        ColorPreset {
+            name: name.into(),
+            adjust: ColorAdjust::default(),
+            six_axis: None,
+            brightness_percent: None,
+        }
+    }
+
+    #[test]
+    fn a_german_name_chosen_after_the_renaming_stays() {
+        let paths = german_install("lang-chosen");
+        let mut cfg = paths.load_config(Vec::new()).unwrap();
+        // The user renames "Accurate" back, as the Color Lab does.
+        cfg.color_presets[2].name = "Genau".into();
+        cfg.profiles[1].settings.get_mut("b").unwrap().color_preset = Some("Genau".into());
+        paths.save_config(&cfg).unwrap();
+
+        let again = paths.load_config(Vec::new()).unwrap();
+        assert_eq!(preset_names(&again)[2], "Genau");
+        assert_eq!(assigned(&again, 1, "b"), Some("Genau"));
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn an_own_german_name_stays_once_the_english_one_is_deleted() {
+        // A renamed German install, a new install, and a config that had nothing to rename.
+        let migrated = german_install("lang-own-migrated");
+        let new = temp_paths("lang-own-new");
+        let unrenamed = temp_paths("lang-own-unrenamed");
+        write_file(
+            &unrenamed,
+            "config.json",
+            br#"{ "ColorPresets": [{ "Name": "Accurate" }] }"#,
+        );
+        for paths in [migrated, new, unrenamed] {
+            let mut cfg = paths.load_config(Vec::new()).unwrap();
+            cfg.color_presets.retain(|p| p.name != "Accurate");
+            cfg.color_presets.push(named_preset("Genau"));
+            paths.save_config(&cfg).unwrap();
+
+            let again = paths.load_config(Vec::new()).unwrap();
+            assert!(preset_names(&again).contains(&"Genau"), "{:?}", paths.dir);
+            let _ = fs::remove_dir_all(&paths.dir);
+        }
+    }
+
+    #[test]
+    fn a_state_that_was_locked_is_renamed_on_a_later_load() {
+        let paths = german_install("lang-state-locked");
+        let lock = lock_file(&paths.state());
+        paths.load_config(Vec::new()).unwrap();
+        drop(lock);
+        assert_eq!(read_file(&paths, "state.json"), GERMAN_STATE.as_bytes());
+
+        paths.load_config(Vec::new()).unwrap();
+        assert_eq!(
+            paths.load_state().active_profile.as_deref(),
+            Some("Movies & HDR games (HDR)")
+        );
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_broken_state_is_left_alone_by_the_renaming() {
+        let paths = german_install("lang-state-broken");
+        write_file(&paths, "state.json", b"{ \"ActiveProfile\": \"Spiel");
+        paths.load_config(Vec::new()).unwrap();
+        assert_eq!(
+            read_file(&paths, "state.json"),
+            b"{ \"ActiveProfile\": \"Spiel"
+        );
+        assert!(!paths.dir.join("state.broken.json").exists());
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn old_names_in_shortcuts_still_find_the_renamed_entry() {
+        let cfg = AppConfig::default_with_monitors(Vec::new());
+        assert_eq!(
+            cfg.find_profile("Spiel (SDR)").map(|p| p.name.as_str()),
+            Some("Game (SDR)")
+        );
+        assert_eq!(
+            cfg.find_preset("Genau").map(|p| p.name.as_str()),
+            Some("Accurate")
+        );
+        assert!(cfg.find_profile("Spiel").is_none());
+    }
+
+    #[test]
+    fn a_version_4_config_gets_the_english_names() {
+        let paths = temp_paths("lang-v4");
+        write_file(
+            &paths,
+            "config.json",
+            br#"{ "Version": 4,
+                 "Profiles": [
+                    { "Name": "Desktop (genau, sRGB)", "Settings": { "a": {} } },
+                    { "Name": "Spiel (lebendig, SDR)", "Settings": { "a": {} } }
+                 ],
+                 "Auto": { "DefaultProfile": "Desktop (genau, sRGB)" } }"#,
+        );
+        write_file(
+            &paths,
+            "state.json",
+            br#"{ "ActiveProfile": "Spiel (lebendig, SDR)" }"#,
+        );
+        let cfg = paths.load_config(Vec::new()).unwrap();
+        assert_eq!(profile_names(&cfg), ["Desktop", "Game (SDR)"]);
+        assert_eq!(assigned(&cfg, 0, "a"), Some("Natural+"));
+        assert_eq!(assigned(&cfg, 1, "a"), Some("Vivid"));
+        assert_eq!(cfg.auto.default_profile.as_deref(), Some("Desktop"));
+        assert_eq!(
+            paths.load_state().active_profile.as_deref(),
+            Some("Game (SDR)")
+        );
+        assert!(!paths.dir.join("config.german-names.json").exists());
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn a_version_5_config_without_assigned_and_hold_loads() {
+        let paths = temp_paths("no-assigned");
+        write_file(
+            &paths,
+            "config.json",
+            br#"{ "Version": 5, "Auto": { "Rules": [
+                 { "Name": "Games", "Profile": "Desktop", "Processes": ["game.exe"] } ] } }"#,
+        );
+        let cfg = paths.load_config(Vec::new()).unwrap();
+        assert!(!cfg.auto.rules[0].assigned);
+        assert!(!cfg.auto.rules[0].hold);
+        let json = serde_json::to_string(&cfg.auto.rules[0]).unwrap();
+        assert!(json.contains("\"Assigned\":false"), "{json}");
+        assert!(json.contains("\"Hold\":false"), "{json}");
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn an_assigned_app_goes_before_a_general_rule_wherever_it_stands() {
+        let rule = |name: &str, assigned| AutoRule {
+            name: name.into(),
+            processes: vec!["game.exe".into()],
+            assigned,
+            ..Default::default()
+        };
+        let auto = AutoConfig {
+            rules: vec![rule("General", false), rule("game.exe", true)],
+            ..Default::default()
+        };
+        let name = |exe| auto.rule_for(exe, "", "").map(|r| r.name.as_str());
+        assert_eq!(name("GAME.EXE"), Some("game.exe"));
+        assert_eq!(name("other.exe"), None);
+    }
+
+    #[test]
+    fn hdr_profiles_are_recognised_by_their_settings_not_their_name() {
+        let profile = |name: &str, hdr| ProfileDef {
+            name: name.into(),
+            hotkey: None,
+            settings: [(
+                "a".to_string(),
+                MonitorSettings {
+                    hdr,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        };
+        assert!(profile("Cinema", Some(true)).uses_hdr());
+        assert!(!profile("HDR look in SDR", Some(false)).uses_hdr());
+        assert!(!profile("HDR", None).uses_hdr());
+    }
+}
