@@ -43,6 +43,8 @@ impl Learn {
         self.codes.clear();
         self.notes.clear();
         self.notes_error = None;
+        self.a.clear();
+        self.b.clear();
         self.ticket += 1;
     }
 

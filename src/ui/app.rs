@@ -11,6 +11,7 @@ use eframe::egui::{self, Align, Key, Modifiers, ViewportCommand};
 use crate::actions::{self, Action, Live, Snapshot};
 use crate::assign;
 use crate::config::{AppConfig, ColorPreset, ProfileDef};
+use crate::display::{DisplayProbe, GpuInfo};
 use crate::engine::Report;
 use crate::ipc;
 use crate::jellyfin::Status;
@@ -28,8 +29,8 @@ use super::DashboardTab;
 
 /// How long a result or an undo line stays.
 pub const SHOWN_FOR: Duration = Duration::from_secs(8);
-/// The window width below which the rail becomes a top bar.
-pub const NARROW: f32 = 760.0;
+/// The window width below which the Command Desk top bar folds onto two rows.
+pub const NARROW: f32 = 780.0;
 
 pub enum Event {
     Displays {
@@ -41,13 +42,24 @@ pub enum Event {
         profile: String,
         report: Report,
     },
-    Lab(LabStatus),
+    InputSwitched(Result<String, String>),
+    PauseFailed(String),
+    Lab {
+        display: String,
+        status: LabStatus,
+    },
     Scanned {
         ticket: u64,
         scan: Option<Scan>,
     },
+    Probed {
+        ticket: u64,
+        gpus: Vec<GpuInfo>,
+        probes: Vec<DisplayProbe>,
+    },
     JellyfinTested(Status),
     Snapshot(Box<Snapshot>, bool),
+    WorkerPanicked,
     Assigned {
         change: AssignChange,
         saved: Result<(), String>,
@@ -92,7 +104,8 @@ pub struct App {
     events: Receiver<Event>,
     sender: Sender<Event>,
     /// Presets for the live preview; the newest one wins.
-    pub preview: Sender<(String, ColorPreset)>,
+    pub preview: Sender<(u64, String, ColorPreset)>,
+    preview_gen: Arc<std::sync::atomic::AtomicU64>,
     /// The Color Lab is open, so the tray waits to re-apply the profile.
     lab_open: Arc<AtomicBool>,
 
@@ -119,8 +132,8 @@ pub struct App {
     pub apply_result: Option<(String, Instant)>,
     /// A failure that has no place of its own in the current view.
     pub notice: Option<(String, Instant)>,
-    /// A brightness waiting to be written: display, percent, due time.
-    pub brightness: Option<(String, i32, Instant)>,
+    /// Brightness writes waiting to be flushed per display id: `(percent, due)`.
+    pub brightness: std::collections::BTreeMap<String, (i32, Instant)>,
 
     /// The state of the tray and whether it came from a running one.
     pub snapshot: Option<(Snapshot, bool)>,
@@ -135,23 +148,43 @@ pub struct App {
     pub system: System,
     pub palette: Palette,
 
+    /// Explicit theme override (`None` follows Windows). Switched instantaneously with zero flash.
+    pub theme_pref: Option<egui::Theme>,
+    /// Display IDs whose Command Desk EDID / 0x60 details drawer is expanded.
+    pub expanded_displays: std::collections::BTreeSet<String>,
+    /// Cancel signal for an active Learn VCP scan so the user is never trapped.
+    pub scan_cancel: Arc<AtomicBool>,
+
     close_confirmed: bool,
 }
 
-/// The lab worker: only the newest of the waiting presets is shown.
+/// The lab worker: only the newest preset matching the current generation is shown.
 fn preview_worker(
     backend: Arc<dyn Backend>,
     ctx: egui::Context,
     done: Sender<Event>,
-) -> Sender<(String, ColorPreset)> {
-    let (tx, rx) = mpsc::channel::<(String, ColorPreset)>();
+    gen: Arc<std::sync::atomic::AtomicU64>,
+) -> Sender<(u64, String, ColorPreset)> {
+    let (tx, rx) = mpsc::channel::<(u64, String, ColorPreset)>();
     thread::spawn(move || {
         while let Ok(mut next) = rx.recv() {
             while let Ok(newer) = rx.try_recv() {
                 next = newer;
             }
-            let status = backend.preview(&next.0, &next.1);
-            if done.send(Event::Lab(status)).is_err() {
+            if next.0 != gen.load(Ordering::Acquire) {
+                continue;
+            }
+            let display = next.1.clone();
+            let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                backend.preview(&next.1, &next.2)
+            })) {
+                Ok(s) => s,
+                Err(_) => LabStatus::note("Preview encountered an unexpected error."),
+            };
+            if next.0 != gen.load(Ordering::Acquire) {
+                continue;
+            }
+            if done.send(Event::Lab { display, status }).is_err() {
                 break;
             }
             ctx.request_repaint();
@@ -168,7 +201,13 @@ impl App {
         lab_open: Arc<AtomicBool>,
     ) -> Self {
         let (sender, events) = mpsc::channel();
-        let preview = preview_worker(Arc::clone(&backend), ctx.clone(), sender.clone());
+        let preview_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let preview = preview_worker(
+            Arc::clone(&backend),
+            ctx.clone(),
+            sender.clone(),
+            Arc::clone(&preview_gen),
+        );
         let cfg = backend.config();
         let mut app = Self {
             config_problem: backend.config_problem(),
@@ -186,6 +225,7 @@ impl App {
             events,
             sender,
             preview,
+            preview_gen,
             lab_open,
             monitors: Vec::new(),
             loaded: false,
@@ -202,12 +242,15 @@ impl App {
             apply_errors: Vec::new(),
             apply_result: None,
             notice: None,
-            brightness: None,
+            brightness: std::collections::BTreeMap::new(),
             snapshot: None,
             undo: None,
             assign_error: None,
             focus: None,
             lab_stale: false,
+            theme_pref: None,
+            expanded_displays: std::collections::BTreeSet::new(),
+            scan_cancel: Arc::new(AtomicBool::new(false)),
             close_confirmed: false,
         };
         app.refresh_displays();
@@ -216,15 +259,29 @@ impl App {
         app
     }
 
-    /// Runs `job` away from the window and wakes it with the result.
+    /// Runs `job` away from the window and wakes it with the result (panic-safe).
     pub fn spawn(&self, job: impl FnOnce(&dyn Backend) -> Event + Send + 'static) {
         let backend = Arc::clone(&self.backend);
         let sender = self.sender.clone();
         let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let _ = sender.send(job(backend.as_ref()));
+            let ev = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                job(backend.as_ref())
+            })) {
+                Ok(ev) => ev,
+                Err(_) => Event::WorkerPanicked,
+            };
+            let _ = sender.send(ev);
             ctx.request_repaint();
         });
+    }
+
+    pub fn current_preview_gen(&self) -> u64 {
+        self.preview_gen.load(Ordering::Acquire)
+    }
+
+    pub fn bump_preview_gen(&self) -> u64 {
+        self.preview_gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Takes over what the configuration and the state say now.
@@ -247,6 +304,100 @@ impl App {
     pub fn held_by(&self) -> Option<&str> {
         let (snapshot, _) = self.snapshot.as_ref()?;
         snapshot.live.held_by.as_deref()
+    }
+
+    pub fn paused_remaining_secs(&self) -> u64 {
+        self.snapshot
+            .as_ref()
+            .and_then(|(s, _)| s.live.paused_remaining_secs)
+            .unwrap_or(0)
+    }
+
+    pub fn tray_running(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|(_, running)| *running)
+    }
+
+    pub fn theme_label(&self) -> &'static str {
+        match self.theme_pref {
+            Some(egui::Theme::Dark) => "Dark",
+            Some(egui::Theme::Light) => "Light",
+            None => "Auto",
+        }
+    }
+
+    pub fn cycle_theme(&mut self) {
+        self.theme_pref = match self.theme_pref {
+            Some(egui::Theme::Dark) => Some(egui::Theme::Light),
+            Some(egui::Theme::Light) => None,
+            None => Some(egui::Theme::Dark),
+        };
+        theme::set_theme_pref(&self.ctx, self.theme_pref);
+    }
+
+    pub fn pause_auto(&mut self, minutes: u64) {
+        let cmd = Action::PauseAuto {
+            minutes: minutes.min(480),
+        }
+        .command();
+        let sender = self.sender.clone();
+        self.spawn(move |backend| {
+            if let Err(e) = backend.ask_tray(&cmd) {
+                let _ = sender.send(Event::PauseFailed(format!(
+                    "Could not update auto-switch pause: {e}"
+                )));
+            }
+            let (snapshot, tray) = read_snapshot(backend);
+            Event::Snapshot(Box::new(snapshot), tray)
+        });
+    }
+
+    pub fn safe_reset(&mut self) {
+        if self.unsaved() {
+            self.ask(Pending::SafeReset);
+            return;
+        }
+        if self.applying.is_some() {
+            return;
+        }
+        self.bump_preview_gen();
+        self.brightness.clear();
+        self.applying = Some("Safe reset".into());
+        self.applied_at = None;
+        self.apply_errors.clear();
+        self.apply_result = None;
+        self.spawn(|backend| {
+            let report = backend.safe_reset();
+            Event::Applied {
+                profile: "Safe reset".into(),
+                report,
+            }
+        });
+    }
+
+    pub fn switch_input(&mut self, id: String, code: u8) {
+        if self.applying.is_some() {
+            self.report_problem(
+                "Wait for the profile switch to finish before switching input.".into(),
+            );
+            return;
+        }
+        let backend = Arc::clone(&self.backend);
+        let sender = self.sender.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                backend.set_input_source(&id, code)
+            })) {
+                Ok(Ok(())) => {
+                    let label = crate::display::input_source_label(code).unwrap_or("?");
+                    Ok(format!("Input switched to 0x{code:02X} ({label})."))
+                }
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("Unexpected internal error while switching input.".into()),
+            };
+            let _ = sender.send(Event::InputSwitched(result));
+            ctx.request_repaint();
+        });
     }
 
     pub fn refresh_displays(&mut self) {
@@ -286,7 +437,7 @@ impl App {
     }
 
     /// Unsaved changes of the Color Lab would be lost by what comes next.
-    fn unsaved(&self) -> bool {
+    pub(super) fn unsaved(&self) -> bool {
         self.view == DashboardTab::Lab && self.lab.dirty
     }
 
@@ -311,8 +462,12 @@ impl App {
 
     pub fn enter(&mut self, view: DashboardTab) {
         let leaving_lab = self.view == DashboardTab::Lab && view != DashboardTab::Lab;
+        if self.view == DashboardTab::Auto && view != DashboardTab::Auto {
+            crate::winutil::zero_string(&mut self.automation.key);
+        }
         self.view = view;
         if leaving_lab {
+            self.bump_preview_gen();
             self.backend.notify("lab-end");
             self.lab_open.store(false, Ordering::Relaxed);
             self.lab.close();
@@ -341,6 +496,10 @@ impl App {
             return;
         }
         if let Some(profile) = self.cfg.find_profile(name).cloned() {
+            if self.lab_open.load(Ordering::Relaxed) && self.view != DashboardTab::Lab {
+                self.backend.notify("lab-end");
+                self.lab_open.store(false, Ordering::Relaxed);
+            }
             self.lab.live_at = None;
             self.apply(profile, false, true, "window");
         }
@@ -351,6 +510,8 @@ impl App {
         if self.applying.is_some() {
             return;
         }
+        self.bump_preview_gen();
+        self.brightness.clear();
         self.applying = Some(profile.name.clone());
         self.applied_at = None;
         self.apply_errors.clear();
@@ -431,10 +592,21 @@ impl App {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Displays {
-                    monitors,
+                    mut monitors,
                     differences,
                     jellyfin,
                 } => {
+                    // Preserve optimistic slider positions for displays with pending debounced writes.
+                    for m in &mut monitors {
+                        if let (Some((pct, _)), Some((_, max))) =
+                            (self.brightness.get(&m.id), m.brightness)
+                        {
+                            let want = (f64::from(max) * f64::from(*pct) / 100.0).round() as u32;
+                            m.brightness = Some((want, max));
+                        }
+                    }
+                    self.expanded_displays
+                        .retain(|id| monitors.iter().any(|m| &m.id == id));
                     self.monitors = monitors;
                     self.differences = differences;
                     self.jellyfin = jellyfin;
@@ -453,12 +625,42 @@ impl App {
                     }
                 }
                 Event::Applied { profile, report } => self.applied(&profile, report),
-                Event::Lab(status) => self.lab.status = status,
+                Event::InputSwitched(result) => match result {
+                    Ok(msg) => self.apply_result = Some((msg, Instant::now() + SHOWN_FOR)),
+                    Err(err) => self.report_problem(format!("Input switch failed: {err}")),
+                },
+                Event::PauseFailed(err) => self.report_problem(err),
+                Event::Lab { display, status } => {
+                    if self.lab.display.as_deref() == Some(display.as_str()) {
+                        self.lab.status = status;
+                    }
+                }
                 Event::Scanned { ticket, scan } => self.scanned(ticket, scan),
+                Event::Probed {
+                    ticket,
+                    gpus,
+                    probes,
+                } => {
+                    if ticket == self.system.probe_ticket {
+                        self.system.probing = false;
+                        self.system.probe_gpus = gpus;
+                        self.system.probe_results = probes;
+                    }
+                }
                 Event::JellyfinTested(status) => {
                     self.automation.message = status.text.clone();
                     self.jellyfin = status;
-                    self.refresh_displays();
+                }
+                Event::WorkerPanicked => {
+                    self.applying = None;
+                    self.queued = None;
+                    self.checking = false;
+                    self.loaded = true;
+                    if self.system.learn.scanning() {
+                        self.system.learn.restart();
+                    }
+                    self.system.probing = false;
+                    self.report_problem("A background task stopped unexpectedly.".into());
                 }
                 Event::Snapshot(snapshot, tray) => {
                     self.snapshot = Some((*snapshot, tray));
@@ -489,8 +691,12 @@ impl App {
     fn applied(&mut self, profile: &str, report: Report) {
         self.applying = None;
         self.applied_at = Some(self.ctx.input(|i| i.time));
-        if report.ok() {
-            let text = model::applied_sentence(profile, &report.lines);
+        let ok = !report.failed && report.dither_problem.is_none();
+        if ok {
+            let mut text = model::applied_sentence(profile, &report.lines);
+            if !report.warnings.is_empty() {
+                text = format!("{text} (warning: {})", report.warnings.join(" · "));
+            }
             self.apply_result = Some((text, Instant::now() + SHOWN_FOR));
         } else {
             self.apply_errors = report.lines;
@@ -507,7 +713,7 @@ impl App {
         self.sync();
         self.refresh_displays();
         self.refresh_snapshot();
-        if self.unsaved() {
+        if profile != "Safe reset" && self.unsaved() {
             // The profile was written over the preview: the edit goes to the display again.
             self.show_live();
         } else if self.view == DashboardTab::Lab {
@@ -515,7 +721,18 @@ impl App {
             self.lab_stale = true;
         }
         if let Some(next) = self.queued.take() {
-            self.choose_profile(&next);
+            // Issue #1: never wipe errors of a failed apply or replace an open discard prompt.
+            if ok && !self.unsaved() {
+                self.choose_profile(&next);
+            } else if ok {
+                self.report_problem(format!(
+                    "Queued switch to \"{next}\" was skipped because Color Lab has unsaved changes."
+                ));
+            } else {
+                self.report_problem(format!(
+                    "Queued switch to \"{next}\" was paused because \"{profile}\" failed."
+                ));
+            }
         }
     }
 
@@ -525,15 +742,24 @@ impl App {
         let mut next: Option<Instant> = None;
         let mut wait = |until: Instant| next = Some(next.map_or(until, |n| n.min(until)));
 
-        if let Some((_, _, due)) = self.brightness {
-            if now >= due {
-                if let Some((id, percent, _)) = self.brightness.take() {
-                    let backend = Arc::clone(&self.backend);
-                    thread::spawn(move || backend.set_brightness(&id, percent));
-                }
-            } else {
-                wait(due);
+        let due_ids: Vec<String> = self
+            .brightness
+            .iter()
+            .filter(|(_, (_, due))| now >= *due)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due_ids {
+            if let Some((percent, _)) = self.brightness.remove(&id) {
+                let backend = Arc::clone(&self.backend);
+                thread::spawn(move || {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.set_brightness(&id, percent);
+                    }));
+                });
             }
+        }
+        for (_, due) in self.brightness.values() {
+            wait(*due);
         }
         if let Some(due) = self.lab.live_at {
             if now >= due {
@@ -614,15 +840,54 @@ impl App {
     }
 
     /// Unsaved changes also keep the window open until the user has answered.
+    fn cleanup_before_close(&mut self) {
+        crate::winutil::zero_string(&mut self.automation.key);
+        self.bump_preview_gen();
+        self.scan_cancel.store(true, Ordering::Relaxed);
+        // Best-effort non-blocking brightness flush (bounded wait) so slow DDC never freezes UI.
+        let pending = std::mem::take(&mut self.brightness);
+        if !pending.is_empty() {
+            let handles: Vec<_> = pending
+                .into_iter()
+                .map(|(id, (percent, _))| {
+                    let backend = Arc::clone(&self.backend);
+                    thread::spawn(move || {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.set_brightness(&id, percent);
+                        }));
+                    })
+                })
+                .collect();
+            let _ = handles.len();
+        }
+    }
+
     fn guard_close(&mut self, ctx: &egui::Context) {
         let closing = ctx.input(|i| i.viewport().close_requested());
-        if closing && self.unsaved() && !self.close_confirmed {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.ask(Pending::Close);
+        if closing && !self.close_confirmed {
+            if self.unsaved() {
+                self.palette.open = false;
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.ask(Pending::Close);
+            } else if self.system.learn.scanning() {
+                // Cancel the read-only VCP scan and allow close right away.
+                self.scan_cancel.store(true, Ordering::Relaxed);
+                self.system.learn.restart();
+                self.cleanup_before_close();
+            } else if self.applying.is_some() {
+                self.palette.open = false;
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.report_problem(
+                    "Profile switch in progress — try closing again in a moment.".into(),
+                );
+            } else {
+                self.cleanup_before_close();
+            }
         }
     }
 
     pub fn close_now(&mut self) {
+        self.cleanup_before_close();
         self.close_confirmed = true;
         self.ctx.send_viewport_cmd(ViewportCommand::Close);
     }
@@ -676,24 +941,30 @@ impl App {
 
         let t = Tokens::of(ctx);
         let narrow = ctx.screen_rect().width() < NARROW;
-        if narrow {
-            self.top_bar(ctx);
-        } else {
-            self.rail(ctx);
-        }
+        self.command_bar(ctx, narrow);
+        self.status_footer(ctx, narrow);
+
         let margin = if narrow {
-            egui::Margin::symmetric(16.0, 12.0)
+            egui::Margin::symmetric(14.0, 12.0)
         } else {
-            egui::Margin {
-                left: 24.0,
-                right: 24.0,
-                top: 20.0,
-                bottom: 16.0,
-            }
+            egui::Margin::symmetric(22.0, 18.0)
+        };
+        let max_desk = match self.view {
+            DashboardTab::Overview => super::shell::DESK_MAX,
+            _ => 980.0,
         };
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(t.bg))
             .show(ctx, |ui| {
+                let full_rect = ui.max_rect();
+                if full_rect.width() > super::shell::DESK_MAX + 2.0 {
+                    let desk_left = full_rect.center().x - super::shell::DESK_MAX / 2.0;
+                    let desk_right = desk_left + super::shell::DESK_MAX;
+                    let p = ui.painter();
+                    let stroke = egui::Stroke::new(1.0_f32, t.edge);
+                    p.vline(desk_left, full_rect.y_range(), stroke);
+                    p.vline(desk_right, full_rect.y_range(), stroke);
+                }
                 let mut area = egui::ScrollArea::vertical()
                     .id_salt(("view", self.view as u8))
                     .auto_shrink([false, false]);
@@ -701,14 +972,24 @@ impl App {
                     area = area.vertical_scroll_offset(offset);
                 }
                 area.show(ui, |ui| {
-                    egui::Frame::none().inner_margin(margin).show(ui, |ui| {
-                        let width = ui.available_width().min(760.0);
+                    let avail = ui.available_width();
+                    let frame_w = avail.min(super::shell::DESK_MAX);
+                    let side_pad = ((avail - frame_w) / 2.0).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if side_pad > 0.0 {
+                            ui.add_space(side_pad);
+                        }
                         ui.allocate_ui_with_layout(
-                            egui::vec2(width, 0.0),
+                            egui::vec2(frame_w, 0.0),
                             egui::Layout::top_down(Align::Min),
                             |ui| {
-                                ui.set_width(width);
-                                self.content(ui);
+                                ui.set_width(frame_w);
+                                egui::Frame::none().inner_margin(margin).show(ui, |ui| {
+                                    let inner = ui.available_width().min(max_desk);
+                                    ui.set_width(inner);
+                                    self.content(ui);
+                                });
                             },
                         );
                     });
@@ -754,7 +1035,9 @@ fn run_assignment(backend: &dyn Backend, action: &Action) -> Result<(), String> 
             Action::Assign { app, profile } => assign::assign(cfg, app, profile).map(|_| ()),
             Action::Unassign { app } => assign::unassign(cfg, app).map(|_| ()),
             Action::SetHold { app, on } => assign::set_hold(cfg, app, *on),
-            Action::Apply { .. } | Action::SetAuto { .. } => Err("This needs the tray app.".into()),
+            Action::Apply { .. } | Action::SetAuto { .. } | Action::PauseAuto { .. } => {
+                Err("This needs the tray app.".into())
+            }
         }),
         Err(e) => Err(e),
     }

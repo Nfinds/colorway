@@ -28,14 +28,16 @@ use super::window::{self, Script};
 use super::{DashboardTab, Options};
 
 /// The situations the demo can show.
-pub const SCENES: [&str; 8] = [
+pub const SCENES: [&str; 10] = [
     "default",
+    "details",
     "diff",
     "no-tray",
     "palette",
     "unsaved",
     "learn-wait",
     "learn-found",
+    "probe",
     "empty",
 ];
 
@@ -46,7 +48,7 @@ pub fn run(view: DashboardTab, scene: &str, options: Options) -> Result<(), Stri
     }
     let view = match scene {
         "unsaved" => DashboardTab::Lab,
-        "learn-wait" | "learn-found" => DashboardTab::Tools,
+        "learn-wait" | "learn-found" | "probe" => DashboardTab::Tools,
         _ => view,
     };
     let backend = Arc::new(DemoBackend::new(scene));
@@ -58,6 +60,15 @@ pub fn run(view: DashboardTab, scene: &str, options: Options) -> Result<(), Stri
 fn script(scene: &str) -> Script {
     let scene = scene.to_string();
     Box::new(move |app: &mut App| match scene.as_str() {
+        "details" => {
+            if let Some(id) = app.monitors.first().map(|m| m.id.clone()) {
+                app.expanded_displays.insert(id);
+            }
+            if let Some(id) = app.monitors.get(1).map(|m| m.id.clone()) {
+                app.expanded_displays.insert(id);
+            }
+            !app.monitors.is_empty()
+        }
         "palette" => {
             if !app.palette.open {
                 app.toggle_palette();
@@ -93,6 +104,12 @@ fn script(scene: &str) -> Script {
             }
             app.system.learn.step == Step::Found
         }
+        "probe" => {
+            if !app.system.probing && app.system.probe_results.is_empty() {
+                app.start_display_probe();
+            }
+            !app.system.probe_results.is_empty()
+        }
         _ => true,
     })
 }
@@ -127,6 +144,10 @@ fn monitor(key: &str, name: &str, six_axis: bool) -> MonitorDef {
         primaries: None,
         six_axis,
         mode_signatures: Vec::new(),
+        ddc_delay_ms: 50,
+        brightness_min: 0,
+        brightness_max: 100,
+        allow_input_switch: false,
     }
 }
 
@@ -177,6 +198,7 @@ impl DemoBackend {
                 reason: "rule “game.exe” matched game.exe".into(),
             }),
             held_by: (scene == "default").then(|| "game.exe".into()),
+            paused_remaining_secs: None,
         };
         let differences = if scene == "diff" {
             vec![
@@ -269,14 +291,40 @@ impl Backend for DemoBackend {
             mode: if hdr { "HDR" } else { "SDR" },
             bits: 10,
             hdr_on: hdr,
+            hdr_supported: true,
+            hdr_user_enabled: hdr,
             acm_on: false,
+            wcg_supported: true,
+            mhc2_supported: Some(true),
+            policy_limited: false,
             gpu: self.gpu_color("demo-a"),
             app_profile: "sRGB IEC61966-2.1".into(),
             brightness: (!hdr).then_some((62, 100)),
+            brightness_bounds: (0, 100),
             contrast: Some((70, 100)),
             six_axis: true,
+            allow_input_switch: false,
             primaries: PANEL,
             detected_mode: Some("Standard".into()),
+            edid: crate::edid::EdidInfo {
+                status: "ok",
+                blocks: 3,
+                checksum_ok: true,
+                edid_version: Some("1.4".into()),
+                primaries: Some(PANEL),
+                srgb_warning: None,
+                hdr: Some(crate::edid::HdrMetadata {
+                    eotfs: crate::edid::HdrEotfs {
+                        sdr: true,
+                        traditional_hdr: false,
+                        st2084_pq: true,
+                        hlg: false,
+                    },
+                    max_luminance_nits: Some(997.0),
+                    max_frame_avg_nits: Some(254.0),
+                    min_luminance_nits: Some(0.005),
+                }),
+            },
         };
         let tv = MonitorSnap {
             id: "demo-b".into(),
@@ -288,14 +336,40 @@ impl Backend for DemoBackend {
             mode: "SDR",
             bits: 8,
             hdr_on: false,
+            hdr_supported: true,
+            hdr_user_enabled: false,
             acm_on: true,
+            wcg_supported: true,
+            mhc2_supported: Some(true),
+            policy_limited: false,
             gpu: self.gpu_color("demo-b"),
             app_profile: "sRGB IEC61966-2.1".into(),
             brightness: None,
+            brightness_bounds: (0, 100),
             contrast: None,
             six_axis: false,
+            allow_input_switch: true,
             primaries: PANEL,
             detected_mode: None,
+            edid: crate::edid::EdidInfo {
+                status: "ok",
+                blocks: 2,
+                checksum_ok: true,
+                edid_version: Some("1.4".into()),
+                primaries: Some(PANEL),
+                srgb_warning: Some("EDID reports exact sRGB primaries."),
+                hdr: Some(crate::edid::HdrMetadata {
+                    eotfs: crate::edid::HdrEotfs {
+                        sdr: true,
+                        traditional_hdr: false,
+                        st2084_pq: true,
+                        hlg: true,
+                    },
+                    max_luminance_nits: Some(600.0),
+                    max_frame_avg_nits: Some(400.0),
+                    min_luminance_nits: None,
+                }),
+            },
         };
         let mut displays = vec![panel, tv];
         if self.scene == "diff" {
@@ -309,14 +383,22 @@ impl Backend for DemoBackend {
                 mode: "?",
                 bits: 0,
                 hdr_on: false,
+                hdr_supported: false,
+                hdr_user_enabled: false,
                 acm_on: false,
+                wcg_supported: false,
+                mhc2_supported: Some(false),
+                policy_limited: false,
                 gpu: GpuColor::Unreadable("not an NVIDIA output".into()),
                 app_profile: "-".into(),
                 brightness: None,
+                brightness_bounds: (0, 100),
                 contrast: None,
                 six_axis: false,
+                allow_input_switch: false,
                 primaries: Primaries::SRGB,
                 detected_mode: None,
+                edid: crate::edid::parse_edid(&[]),
             });
         }
         displays
@@ -344,6 +426,32 @@ impl Backend for DemoBackend {
     }
 
     fn set_brightness(&self, _id: &str, _percent: i32) {}
+
+    fn set_input_source(&self, id: &str, code: u8) -> Result<(), String> {
+        let allowed = self
+            .read_displays()
+            .into_iter()
+            .find(|d| d.id == id)
+            .is_some_and(|d| d.allow_input_switch);
+        if !allowed {
+            return Err(
+                "Input switching (0x60) is disabled. Enable AllowInputSwitch first.".into(),
+            );
+        }
+        crate::display::input_source_label(code)
+            .map(|_| ())
+            .ok_or_else(|| format!("Input source 0x{code:02X} is not allowed."))
+    }
+
+    fn safe_reset(&self) -> Report {
+        let mut state = self.state();
+        state.active.clear();
+        state.differences.clear();
+        let mut r = Report::default();
+        r.lines
+            .push("Demo: GPU color disabled and active profile cleared.".into());
+        r
+    }
 
     fn scan(&self, _id: &str) -> Option<Scan> {
         #[cfg(test)]
@@ -408,6 +516,12 @@ impl Backend for DemoBackend {
             return Ok(serde_json::json!(snapshot).to_string());
         }
         match Action::from_command(command) {
+            Some(Ok(Action::PauseAuto { minutes })) => {
+                let mut st = self.state();
+                let secs = minutes.min(480).saturating_mul(60);
+                st.live.paused_remaining_secs = (secs > 0).then_some(secs);
+                Ok("done".into())
+            }
             Some(Ok(action)) => {
                 let mut change = |cfg: &mut AppConfig| match &action {
                     Action::Assign { app, profile } => {
@@ -476,6 +590,66 @@ impl Backend for DemoBackend {
         )
     }
 
+    fn probe_displays(
+        &self,
+    ) -> (
+        Vec<crate::display::GpuInfo>,
+        Vec<crate::display::DisplayProbe>,
+    ) {
+        let gpus = vec![crate::display::GpuInfo {
+            vendor: "NVIDIA".into(),
+            name: "Demo GPU 9000".into(),
+            driver_version: Some("999.99".into()),
+            active: true,
+        }];
+        let probes = self
+            .read_displays()
+            .into_iter()
+            .map(|m| crate::display::DisplayProbe {
+                id: m.id.clone(),
+                key: m.key.clone(),
+                name: m.name.clone(),
+                gdi_name: m.gdi_name.clone(),
+                target_id: m.target_id,
+                match_id: m.name.to_ascii_uppercase().replace(' ', ""),
+                mode: m.mode.to_string(),
+                bits: m.bits,
+                hdr_supported: m.hdr_supported,
+                hdr_on: m.hdr_on,
+                wcg_supported: m.wcg_supported,
+                wcg_on: m.acm_on,
+                policy_limited: m.policy_limited,
+                nvapi_status: if matches!(m.gpu, GpuColor::Unreadable(_)) {
+                    "Unavailable".into()
+                } else {
+                    "Readable (inactive) · Set untested (read-only)".into()
+                },
+                mhc2: m.mhc2_supported.map(|s| crate::display::Mhc2CapsInfo {
+                    supported: s,
+                    lut_entries: if s { 4096 } else { 0 },
+                    matrix_rows: if s { 3 } else { 0 },
+                    matrix_cols: if s { 3 } else { 0 },
+                }),
+                edid: m.edid.clone(),
+                ddc: crate::display::DdcProbe {
+                    responded: m.brightness.is_some(),
+                    cooling_down_secs: 0,
+                    brightness: m.brightness,
+                    contrast: m.contrast,
+                    six_axis_codes: if m.six_axis {
+                        (0x59u8..=0x5Eu8).collect()
+                    } else {
+                        Vec::new()
+                    },
+                },
+                suggested_key: m.name.to_ascii_lowercase().replace(' ', "-"),
+                suggested_primaries: m.primaries,
+                suggested_six_axis: m.six_axis,
+            })
+            .collect();
+        (gpus, probes)
+    }
+
     fn driver_version(&self) -> Option<String> {
         Some("999.99".into())
     }
@@ -493,7 +667,7 @@ mod tests {
 
     /// What the demo and the views must not reach for: the real program goes through
     /// `RealBackend` only.
-    const REAL: [&str; 14] = [
+    const REAL: [&str; 21] = [
         "Engine::new",
         "RealBackend",
         "Display::",
@@ -508,6 +682,13 @@ mod tests {
         "log_msg",
         "Command::new",
         "copy_text",
+        "std::net",
+        "std::process",
+        "windows::",
+        "WinHttp",
+        "ShellExecute",
+        "OpenClipboard",
+        "std::env",
     ];
 
     #[test]
@@ -525,6 +706,7 @@ mod tests {
             ("model.rs", include_str!("model.rs")),
             ("widgets.rs", include_str!("widgets.rs")),
             ("window.rs", include_str!("window.rs")),
+            ("test_pattern.rs", include_str!("test_pattern.rs")),
         ];
         for (name, source) in sources {
             // The tests name the words they look for.

@@ -18,6 +18,8 @@ const INVALID_REQUEST: i32 = -32600;
 const UNKNOWN_METHOD: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+
 /// Answers until `input` ends. `tray` sends one pipe command, see `ipc::request`.
 pub fn serve(
     mut input: impl BufRead,
@@ -27,8 +29,25 @@ pub fn serve(
     let mut line = Vec::new();
     loop {
         line.clear();
-        if input.read_until(b'\n', &mut line)? == 0 {
+        let n = std::io::Read::take(input.by_ref(), (MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
             return Ok(());
+        }
+        if line.len() > MAX_LINE_BYTES && !line.ends_with(b"\n") {
+            // Drain remainder of oversized line so the next message stays aligned.
+            let mut sink = Vec::new();
+            loop {
+                sink.clear();
+                let r = std::io::Read::take(input.by_ref(), 65_536).read_until(b'\n', &mut sink)?;
+                if r == 0 || sink.ends_with(b"\n") {
+                    break;
+                }
+            }
+            let reply = error(Value::Null, INVALID_REQUEST, "message too large");
+            writeln!(output, "{reply}")?;
+            output.flush()?;
+            continue;
         }
         let message = line.trim_ascii();
         if message.is_empty() {
@@ -101,6 +120,7 @@ fn describe(tool: &Tool) -> Value {
             let kind = match p.kind {
                 Kind::Text => "string",
                 Kind::Flag => "boolean",
+                Kind::Integer => "integer",
             };
             let schema = json!({"type": kind, "description": p.about});
             (p.name.to_string(), schema)
@@ -155,6 +175,7 @@ fn run(
             let displays = tray(ipc::STATUS_NEUTRAL)?;
             Ok(format!("{}\n\n{displays}", json!(snap)))
         }
+        Request::DisplayInfo => tray("display-info"),
         Request::Profiles => {
             let snap = snapshot(tray)?;
             let list = json!({"active_profile": snap.active_profile, "profiles": snap.profiles});
@@ -247,9 +268,11 @@ mod tests {
             names,
             [
                 "get_status",
+                "get_display_info",
                 "list_profiles",
                 "apply_profile",
                 "set_auto_switch",
+                "pause_auto",
                 "assign_app",
                 "remove_assignment"
             ]
@@ -258,7 +281,11 @@ mod tests {
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         }
         assert_eq!(
-            tools[4]["inputSchema"]["required"],
+            tools[5]["inputSchema"]["properties"]["minutes"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            tools[6]["inputSchema"]["required"],
             json!(["app", "profile"])
         );
         assert_eq!(replies[3]["result"]["protocolVersion"], "2025-11-25");
@@ -310,6 +337,26 @@ mod tests {
         );
         assert_eq!(replies[0]["result"]["content"][0]["text"], "Done.");
         assert_eq!(replies[0]["result"]["isError"], Value::Null);
+
+        let (replies, sent) = session(&call_tool("pause_auto", json!({"minutes": 30})), ok);
+        assert_eq!(
+            Action::from_command(&sent[0]),
+            Some(Ok(Action::PauseAuto { minutes: 30 }))
+        );
+        assert_eq!(replies[0]["result"]["isError"], Value::Null);
+
+        let (replies, sent) = session(&call_tool("pause_auto", json!({"minutes": 481})), ok);
+        assert!(sent.is_empty());
+        assert_eq!(replies[0]["result"]["isError"], true);
+
+        let (replies, sent) = session(&call_tool("get_display_info", json!({})), |cmd| {
+            Ok(format!("[{{\"cmd\":\"{cmd}\"}}]"))
+        });
+        assert_eq!(sent, ["display-info"]);
+        assert!(replies[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("display-info"));
     }
 
     #[test]

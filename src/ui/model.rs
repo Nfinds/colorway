@@ -48,9 +48,11 @@ pub fn live_result(preset: &str, report: Report) -> LabStatus {
     if report.failed {
         return LabStatus::note(report.lines.join("  "));
     }
-    let text = match report.dither_problem {
-        Some(problem) => format!("Live: {preset} ({problem})"),
-        None => format!("Live: {preset}"),
+    let suffix = if report.used_mhc2 { " · MHC2" } else { "" };
+    let text = match (report.dither_problem, report.warnings.first()) {
+        (Some(problem), _) => format!("Live: {preset}{suffix} ({problem})"),
+        (None, Some(warn)) => format!("Live: {preset}{suffix} ({warn})"),
+        (None, None) => format!("Live: {preset}{suffix}"),
     };
     LabStatus { text, live: true }
 }
@@ -174,6 +176,7 @@ pub fn mode_tag(ok: bool, mode: &str, bits: u32) -> String {
 pub fn gpu_fact(gpu: &GpuColor) -> (String, Option<String>) {
     match gpu {
         GpuColor::Preset(name) => (name.clone(), None),
+        GpuColor::Mhc2(name) => (format!("{name} · MHC2"), None),
         GpuColor::Off => ("Off".into(), None),
         GpuColor::Custom => ("Custom matrix".into(), None),
         GpuColor::Unreadable(why) => ("Not readable".into(), Some(why.clone())),
@@ -377,9 +380,11 @@ pub fn neutral_preset(name: &str) -> ColorPreset {
 /// A profile that still names the preset keeps it from being deleted.
 pub fn preset_in_use(cfg: &AppConfig, name: &str) -> bool {
     cfg.profiles.iter().any(|p| {
-        p.settings
-            .values()
-            .any(|s| s.color_preset.as_deref() == Some(name))
+        p.settings.values().any(|s| {
+            s.color_preset
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(name))
+        })
     })
 }
 
@@ -655,7 +660,7 @@ mod tests {
         let failed = Report {
             lines: vec!["A: color failed".into()],
             failed: true,
-            dither_problem: None,
+            ..Report::default()
         };
         let failed = live_result("Vivid", failed);
         assert_eq!(failed.shown(true), "A: color failed");
@@ -675,7 +680,20 @@ mod tests {
         assert_eq!(mode_tag(false, "?", 0), "Mode not readable");
         assert_eq!(gpu_fact(&GpuColor::Off).0, "Off");
         assert_eq!(gpu_fact(&GpuColor::Preset("Vivid".into())).0, "Vivid");
+        assert_eq!(gpu_fact(&GpuColor::Mhc2("Vivid".into())).0, "Vivid · MHC2");
         assert_eq!(gpu_fact(&GpuColor::Custom).0, "Custom matrix");
+        let mhc2_rep = Report {
+            lines: vec!["Demo: color \"Vivid\" via MHC2".into()],
+            used_mhc2: true,
+            ..Default::default()
+        };
+        assert_eq!(live_result("Vivid", mhc2_rep).text, "Live: Vivid · MHC2");
+        let spoof_rep = Report {
+            lines: vec!["Demo: color \"via MHC2\"".into()],
+            used_mhc2: false,
+            ..Default::default()
+        };
+        assert_eq!(live_result("via MHC2", spoof_rep).text, "Live: via MHC2");
         let (value, why) = gpu_fact(&GpuColor::Unreadable("no NVIDIA GPU".into()));
         assert_eq!(value, "Not readable");
         assert_eq!(why.as_deref(), Some("no NVIDIA GPU"));

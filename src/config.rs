@@ -57,6 +57,42 @@ fn successor(table: &[(&str, &'static str)], name: &str) -> Option<&'static str>
 
 const MAX_LOG_BYTES: u64 = 1024 * 1024; // 1 MiB log rotation
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum ColorBackend {
+    /// Try NVAPI CSC first; automatically fall back to Windows MHC2 ICC profiles on `-104`.
+    #[default]
+    Auto,
+    /// Use undocumented NVAPI CSC only.
+    Nvapi,
+    /// Use Windows WCS/DWM hardware color profiles (`MHC2` ICC tag) exclusively.
+    Mhc2,
+}
+
+impl ColorBackend {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (NVAPI → MHC2)",
+            Self::Nvapi => "NVAPI CSC",
+            Self::Mhc2 => "Windows MHC2",
+        }
+    }
+}
+
+/// Active Colorway-managed MHC2 ICC profile state recorded per monitor key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Mhc2State {
+    pub profile_file: String,
+    pub adjust: ColorAdjust,
+    pub preset_name: String,
+    pub primaries: Primaries,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct AppConfig {
@@ -64,6 +100,8 @@ pub struct AppConfig {
     pub version: u32,
     #[serde(default = "default_true")]
     pub dither: bool,
+    #[serde(default, skip_serializing_if = "ColorBackend::is_auto")]
+    pub color_backend: ColorBackend,
     #[serde(default = "default_check_interval")]
     pub check_interval_seconds: u32,
     #[serde(default)]
@@ -105,6 +143,24 @@ pub struct MonitorDef {
     pub six_axis: bool,
     #[serde(default)]
     pub mode_signatures: Vec<ModeSignature>,
+    /// Delay between consecutive DDC/CI commands (ms). Default 50 ms protects sensitive scalers.
+    #[serde(default = "default_ddc_delay_ms")]
+    pub ddc_delay_ms: u32,
+    /// Optional brightness range limits (0..=100).
+    #[serde(default)]
+    pub brightness_min: i32,
+    #[serde(default = "default_brightness_max")]
+    pub brightness_max: i32,
+    /// Opt-in gate for DDC/CI Input Source switching (VCP 0x60). Default false.
+    #[serde(default)]
+    pub allow_input_switch: bool,
+}
+
+fn default_ddc_delay_ms() -> u32 {
+    50
+}
+fn default_brightness_max() -> i32 {
+    100
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,40 +296,49 @@ impl AutoConfig {
 
 impl AutoRule {
     pub fn matches(&self, exe: &str, path: &str, title: &str) -> bool {
-        if self.processes.is_empty()
-            && self.title_contains.is_empty()
-            && self.path_contains.is_empty()
-        {
-            return false;
-        }
-        if self
-            .exclude_processes
+        let procs: Vec<&str> = self
+            .processes
             .iter()
-            .any(|x| x.eq_ignore_ascii_case(exe))
-        {
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let titles: Vec<String> = self
+            .title_contains
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let paths: Vec<String> = self
+            .path_contains
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if procs.is_empty() && titles.is_empty() && paths.is_empty() {
             return false;
         }
-        if !self.processes.is_empty() && !self.processes.iter().any(|x| x.eq_ignore_ascii_case(exe))
-        {
-            return false;
-        }
-        if !self.title_contains.is_empty() {
-            let t_low = title.to_lowercase();
-            if !self
-                .title_contains
+        if !exe.is_empty()
+            && self
+                .exclude_processes
                 .iter()
-                .any(|x| t_low.contains(&x.to_lowercase()))
-            {
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .any(|x| x.eq_ignore_ascii_case(exe))
+        {
+            return false;
+        }
+        if !procs.is_empty() && !procs.iter().any(|x| x.eq_ignore_ascii_case(exe)) {
+            return false;
+        }
+        if !titles.is_empty() {
+            let t_low = title.to_lowercase();
+            if !titles.iter().any(|x| t_low.contains(x.as_str())) {
                 return false;
             }
         }
-        if !self.path_contains.is_empty() {
+        if !paths.is_empty() {
             let p_low = path.to_lowercase();
-            if !self
-                .path_contains
-                .iter()
-                .any(|x| p_low.contains(&x.to_lowercase()))
-            {
+            if !paths.iter().any(|x| p_low.contains(x.as_str())) {
                 return false;
             }
         }
@@ -343,6 +408,12 @@ pub struct AppState {
     /// line all load colours, and the matrix read from the driver says nothing of a ramp.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gpu_color: BTreeMap<String, ColorAdjust>,
+    /// Active Colorway-managed MHC2 ICC profile state per monitor key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mhc2_color: BTreeMap<String, Mhc2State>,
+    /// Remembered DDC brightness (%) for SDR profiles per monitor key (restored on HDR exit).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_brightness_sdr: BTreeMap<String, i32>,
 }
 
 impl AppState {
@@ -493,7 +564,18 @@ pub fn default_rules() -> Vec<AutoRule> {
 impl AppConfig {
     /// Creates a generic default configuration using discovered monitors (no hardcoded private paths).
     pub fn default_with_monitors(discovered: Vec<MonitorDef>) -> Self {
+        let hdr_supported: Vec<bool> = (0..discovered.len()).map(|idx| idx == 0).collect();
+        Self::default_with_monitors_caps(discovered, &hdr_supported)
+    }
+
+    /// Creates a default configuration enabling `Hdr: true` in the HDR profile only for
+    /// the first monitor that actually reports `hdr_supported == true`.
+    pub fn default_with_monitors_caps(discovered: Vec<MonitorDef>, hdr_supported: &[bool]) -> Self {
         let primary_key = discovered.first().map(|m| m.key.clone());
+        let hdr_primary = discovered
+            .iter()
+            .enumerate()
+            .position(|(idx, _)| hdr_supported.get(idx).copied().unwrap_or(false));
 
         let mut desktop_settings = BTreeMap::new();
         let mut vivid_settings = BTreeMap::new();
@@ -526,7 +608,7 @@ impl AppConfig {
             );
             hdr_settings.insert(
                 m.key.clone(),
-                if idx == 0 {
+                if Some(idx) == hdr_primary {
                     MonitorSettings {
                         hdr: Some(true),
                         ..Default::default()
@@ -545,6 +627,7 @@ impl AppConfig {
         Self {
             version: CURRENT_VERSION,
             dither: true,
+            color_backend: ColorBackend::Auto,
             check_interval_seconds: 120,
             monitors: discovered,
             profiles: vec![
@@ -696,18 +779,88 @@ impl AppPaths {
         self.dir.join("log.txt")
     }
     pub fn learn_log(&self) -> PathBuf {
-        self.dir.join("lern-scans.txt")
+        let new = self.dir.join("learn-scans.txt");
+        let old = self.dir.join("lern-scans.txt");
+        if !new.exists() && old.exists() {
+            old
+        } else {
+            new
+        }
     }
 
     /// Reads config.json, creating or migrating it if needed. `Err` means that an existing
     /// file could not be used: it stays as it is, and the message says why.
+    #[cfg(test)]
     pub fn load_config(&self, discovered_monitors: Vec<MonitorDef>) -> Result<AppConfig, String> {
-        let bytes = match fs::read(self.config()) {
+        let hdr: Vec<bool> = (0..discovered_monitors.len()).map(|i| i == 0).collect();
+        self.load_config_with_caps(discovered_monitors, &hdr)
+    }
+
+    /// Strictly read-only config load for `--probe`: never creates files, backups, locks,
+    /// migrations, or state updates on disk.
+    pub fn read_config_for_probe(
+        &self,
+        discovered_monitors: Vec<MonitorDef>,
+        hdr_supported: &[bool],
+    ) -> Result<AppConfig, String> {
+        let bytes = match read_bounded(&self.config(), MAX_CONFIG_BYTES) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let def = AppConfig::default_with_monitors(discovered_monitors);
-                let _ = self.save_config(&def);
-                return Ok(def);
+                return Ok(AppConfig::default_with_monitors_caps(
+                    discovered_monitors,
+                    hdr_supported,
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "config.json cannot be read and stays unchanged: {e}"
+                ));
+            }
+        };
+        let mut cfg: AppConfig = parse_json(&bytes).map_err(|e| {
+            format!("config.json is invalid and was left untouched by --probe. {e}")
+        })?;
+        if cfg.version < CURRENT_VERSION {
+            if cfg.version == 4 {
+                migrate_v4(&mut cfg);
+            } else {
+                return Err(format!(
+                    "config.json uses legacy version {} and was left untouched by --probe.",
+                    cfg.version
+                ));
+            }
+        }
+        if !cfg.english_names {
+            cfg.rename_german_defaults();
+            cfg.english_names = true;
+        }
+        if cfg.color_presets.is_empty() {
+            cfg.color_presets = default_presets();
+        }
+        Ok(cfg)
+    }
+
+    pub fn load_config_with_caps(
+        &self,
+        discovered_monitors: Vec<MonitorDef>,
+        hdr_supported: &[bool],
+    ) -> Result<AppConfig, String> {
+        let bytes = match read_bounded(&self.config(), MAX_CONFIG_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let def = AppConfig::default_with_monitors_caps(discovered_monitors, hdr_supported);
+                return with_file_lock(&self.config(), || {
+                    match read_bounded(&self.config(), MAX_CONFIG_BYTES) {
+                        Ok(existing) => parse_json::<AppConfig>(&existing),
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            self.save_config(&def)?;
+                            Ok(def.clone())
+                        }
+                        Err(err) => Err(format!(
+                            "config.json cannot be read and stays unchanged: {err}"
+                        )),
+                    }
+                });
             }
             Err(e) => {
                 return Err(format!(
@@ -734,15 +887,29 @@ impl AppPaths {
             // Backup older config version before migrating
             self.backup(&format!("config.v{}", cfg.version), &bytes)
                 .map_err(|why| format!("config.json stays unchanged. {why}"))?;
-            let cfg = if cfg.version == 4 {
+            let mut migrated = if cfg.version == 4 {
                 let mut cfg = cfg;
                 migrate_v4(&mut cfg);
                 cfg
             } else {
-                AppConfig::default_with_monitors(discovered_monitors)
+                AppConfig::default_with_monitors_caps(discovered_monitors, hdr_supported)
             };
-            let _ = self.save_config(&cfg);
-            cfg
+            match with_file_lock(&self.config(), || {
+                // Re-read inside lock so a concurrent migration or save is never clobbered.
+                if let Ok(now_bytes) = read_bounded(&self.config(), MAX_CONFIG_BYTES) {
+                    if let Ok(now_cfg) = parse_json::<AppConfig>(&now_bytes) {
+                        if now_cfg.version >= CURRENT_VERSION {
+                            return Ok(now_cfg);
+                        }
+                    }
+                }
+                self.save_config(&migrated)?;
+                Ok(migrated.clone())
+            }) {
+                Ok(actual) => migrated = actual,
+                Err(e) => log_msg(&format!("config.json migration was not saved: {e}")),
+            }
+            migrated
         };
         if cfg.color_presets.is_empty() {
             cfg.color_presets = default_presets();
@@ -760,10 +927,27 @@ impl AppPaths {
         }
         cfg.rename_german_defaults();
         cfg.english_names = true;
-        if let Err(e) = self.save_config(&cfg) {
-            log_msg(&format!("config.json was not updated: {e}"));
+        match with_file_lock(&self.config(), || {
+            if let Ok(now_bytes) = read_bounded(&self.config(), MAX_CONFIG_BYTES) {
+                if let Ok(mut now_cfg) = parse_json::<AppConfig>(&now_bytes) {
+                    if now_cfg.english_names {
+                        return Ok(now_cfg);
+                    }
+                    now_cfg.rename_german_defaults();
+                    now_cfg.english_names = true;
+                    self.save_config(&now_cfg)?;
+                    return Ok(now_cfg);
+                }
+            }
+            self.save_config(&cfg)?;
+            Ok(cfg.clone())
+        }) {
+            Ok(saved) => saved,
+            Err(e) => {
+                log_msg(&format!("config.json was not updated: {e}"));
+                cfg
+            }
         }
-        cfg
     }
 
     /// Lets state.json follow a renamed profile. Only a readable state file is touched, so
@@ -792,7 +976,7 @@ impl AppPaths {
     /// `Err` means that there is one that cannot be used as it is, so nothing may be
     /// written over it; `load_config` is the one that migrates and copies.
     pub fn current_config(&self) -> Result<Option<AppConfig>, String> {
-        let bytes = match retry(|| fs::read(self.config())) {
+        let bytes = match retry(|| read_bounded(&self.config(), MAX_CONFIG_BYTES)) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => {
@@ -843,7 +1027,7 @@ impl AppPaths {
         path: &Path,
         stem: &str,
     ) -> Result<Option<(T, Vec<u8>)>, String> {
-        match fs::read(path) {
+        match read_bounded(path, MAX_CONFIG_BYTES) {
             Ok(old) => match parse_json::<T>(&old) {
                 Ok(parsed) => Ok(Some((parsed, old))),
                 Err(e) => {
@@ -876,7 +1060,9 @@ impl AppPaths {
                     return Ok(name);
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    if fs::read(&path).is_ok_and(|old| old == bytes) {
+                    if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64)
+                        && read_bounded(&path, MAX_CONFIG_BYTES).is_ok_and(|old| old == bytes)
+                    {
                         return Ok(name);
                     }
                 }
@@ -891,7 +1077,7 @@ impl AppPaths {
     }
 
     pub fn read_state(&self) -> Option<AppState> {
-        parse_json(&fs::read(self.state()).ok()?).ok()
+        parse_json(&read_bounded(&self.state(), MAX_CONFIG_BYTES).ok()?).ok()
     }
 
     /// Daemon and dashboard share state.json: apply `change` to the file's current content,
@@ -901,18 +1087,21 @@ impl AppPaths {
         st: &mut AppState,
         change: impl FnOnce(&mut AppState),
     ) -> Result<(), String> {
-        let read = retry(|| fs::read(self.state()));
-        if let Some(current) = read.as_ref().ok().and_then(|b| parse_json(b).ok()) {
-            *st = current;
-        }
-        change(st);
-        match read {
-            // What this process remembers may be older than the file: leave the file alone.
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                Err(format!("read {:?}: {e}", self.state()))
+        let state_path = self.state();
+        with_file_lock(&state_path, || {
+            let read = retry(|| read_bounded(&state_path, MAX_CONFIG_BYTES));
+            if let Some(current) = read.as_ref().ok().and_then(|b| parse_json(b).ok()) {
+                *st = current;
             }
-            _ => self.save_state(st),
-        }
+            change(st);
+            match read {
+                // What this process remembers may be older than the file: leave the file alone.
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    Err(format!("read {:?}: {e}", self.state()))
+                }
+                _ => self.save_state(st),
+            }
+        })
     }
 
     pub fn save_state(&self, st: &AppState) -> Result<(), String> {
@@ -979,16 +1168,141 @@ fn retry<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     op()
 }
 
-/// Replaces `path` as a whole. On failure the old file stays.
+/// Acquires an exclusive advisory lock file for cross-process read-modify-write safety.
+/// Uses bounded retries with `LOCKFILE_FAIL_IMMEDIATELY` and fails closed if the lock cannot
+/// be obtained so callers never run read-modify-write unlocked.
+pub fn with_file_lock<T>(path: &Path, op: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        LockFileEx, UnlockFileEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows::Win32::System::IO::OVERLAPPED;
+
+    let lock_path = path.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&lock_path)
+        .map_err(|e| format!("open lock {lock_path:?}: {e}"))?;
+    {
+        use std::os::windows::fs::MetadataExt;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat lock {lock_path:?}: {e}"))?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(format!("refusing symlink lock file {lock_path:?}"));
+        }
+    }
+    let handle = HANDLE(file.as_raw_handle());
+    let mut acquired = false;
+    let mut last_err = String::new();
+    for _ in 0..50 {
+        let mut ov = OVERLAPPED::default();
+        match unsafe {
+            LockFileEx(
+                handle,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+        } {
+            Ok(()) => {
+                acquired = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    if !acquired {
+        return Err(format!("lock busy {lock_path:?}: {last_err}"));
+    }
+    let res = op();
+    let mut ov2 = OVERLAPPED::default();
+    let _ = unsafe { UnlockFileEx(handle, 0, 1, 0, &mut ov2) };
+    res
+}
+
+const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn read_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let f = fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} byte limit"),
+        ));
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    f.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} byte limit"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Replaces `path` as a whole using an unpredictable `create_new` temp file (anti-symlink/race).
+/// On failure the old file stays.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    // Daemon, dashboard and command line write at the same time: one temp file each.
     static SEQUENCE: AtomicU32 = AtomicU32::new(0);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
-    let result = fs::write(&tmp, bytes)
+    let (mut tmp, mut file) = (PathBuf::new(), None);
+    let mut last_err = String::new();
+    for _ in 0..8 {
+        let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let salt = (ts as u64)
+            ^ ((std::process::id() as u64) << 32)
+            ^ (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let candidate = path.with_extension(format!("{salt:016x}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp = candidate;
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+            }
+            Err(e) => return Err(format!("create {candidate:?}: {e}")),
+        }
+    }
+    let Some(mut f) = file else {
+        return Err(format!("could not create temp file: {last_err}"));
+    };
+    let write_res = (|| -> std::io::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    drop(f);
+    let result = write_res
         .map_err(|e| format!("write {tmp:?}: {e}"))
         .and_then(|()| {
             retry(|| fs::rename(&tmp, path)).map_err(|e| format!("replace {path:?}: {e}"))
@@ -1018,15 +1332,123 @@ pub fn log_msg(msg: &str) {
         }
     }
     let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-    let line = format!("{ts}  {msg}\r\n");
+    let safe = crate::winutil::escape_control_chars(msg);
+    let line = format!("{ts}  {safe}\r\n");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());
     }
 }
 
+fn is_control_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+        )
+}
+
+/// Adds an unconfigured display from a capability probe into `cfg` with a unique key
+/// and safe defaults (`AllowInputSwitch: false`, `Hdr: true` only when supported and no
+/// other monitor in that HDR profile already enables HDR).
+pub fn adopt_monitor_from_probe(
+    cfg: &mut AppConfig,
+    probe: &crate::display::DisplayProbe,
+) -> Result<String, String> {
+    let match_id = probe.match_id.trim();
+    if match_id.is_empty() {
+        return Err("Display has no stable EDID match identifier to store in config.json.".into());
+    }
+    if match_id.chars().count() < 3
+        || match_id.starts_with(r"\\")
+        || match_id
+            .chars()
+            .any(|c| is_control_or_bidi(c) || c.is_whitespace())
+    {
+        return Err(
+            "Display match identifier is not a stable EDID ID and cannot be saved to config.json."
+                .into(),
+        );
+    }
+    let cand_low = match_id.to_ascii_lowercase();
+    if cfg.monitors.iter().any(|m| {
+        let existing_low = m.match_str.trim().to_ascii_lowercase();
+        !existing_low.is_empty()
+            && (existing_low.contains(&cand_low) || cand_low.contains(&existing_low))
+    }) {
+        return Err("Display is already configured (or overlaps an existing match ID).".into());
+    }
+    let key = crate::display::unique_monitor_key(&probe.suggested_key, &cfg.monitors);
+    let clean_name: String = probe
+        .name
+        .chars()
+        .filter(|&c| !is_control_or_bidi(c))
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let name = if clean_name.is_empty() {
+        key.clone()
+    } else {
+        clean_name
+    };
+    cfg.monitors.push(MonitorDef {
+        key: key.clone(),
+        name,
+        match_str: match_id.to_string(),
+        primaries: Some(probe.suggested_primaries),
+        six_axis: probe.suggested_six_axis,
+        mode_signatures: Vec::new(),
+        ddc_delay_ms: 50,
+        brightness_min: 0,
+        brightness_max: 100,
+        allow_input_switch: false,
+    });
+    for p in &mut cfg.profiles {
+        let entry = if p.uses_hdr() {
+            let any_hdr_enabled = p.settings.values().any(|s| s.hdr == Some(true));
+            if probe.hdr_supported && !any_hdr_enabled {
+                MonitorSettings {
+                    hdr: Some(true),
+                    ..Default::default()
+                }
+            } else {
+                MonitorSettings {
+                    hdr: Some(false),
+                    wcg: Some(false),
+                    color_preset: Some(PRESET_NATURAL.into()),
+                    ..Default::default()
+                }
+            }
+        } else {
+            MonitorSettings {
+                hdr: Some(false),
+                wcg: Some(false),
+                sdr_icc_profile: Some("sRGB Color Space Profile.icm".into()),
+                color_preset: Some(PRESET_NATURAL.into()),
+                ddc: None,
+            }
+        };
+        p.settings.entry(key.clone()).or_insert(entry);
+    }
+    Ok(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_rule_elements_do_not_match_everything() {
+        let r = AutoRule {
+            name: "empty".into(),
+            profile: PROFILE_DESKTOP.into(),
+            processes: vec!["".into()],
+            title_contains: vec!["   ".into()],
+            path_contains: vec!["".into()],
+            ..Default::default()
+        };
+        assert!(!r.matches("", "C:\\Windows\\System32\\foo.exe", "Anything"));
+        assert!(!r.matches("app.exe", "C:\\app.exe", "Window"));
+    }
 
     #[test]
     fn parses_legacy_v5_json_ignoring_deprecated_fields() {
@@ -1486,8 +1908,11 @@ mod tests {
         assert_eq!(assigned(&cfg, 0, "a"), Some("Genau"));
         assert_eq!(cfg.auto.default_profile.as_deref(), Some("Spiel (SDR)"));
         assert_eq!(read_file(&paths, "state.json"), state.as_bytes());
-        // Only the marker was added, so there is no copy.
-        assert_eq!(file_names(&paths), ["config.json", "state.json"]);
+        // Only the marker (plus the advisory lock file) was added, so there is no backup copy.
+        assert_eq!(
+            file_names(&paths),
+            ["config.json", "config.lock", "state.json"]
+        );
         let _ = fs::remove_dir_all(&paths.dir);
     }
 
@@ -1502,7 +1927,7 @@ mod tests {
         let cfg = paths.load_config(Vec::new()).unwrap();
         assert_eq!(profile_names(&cfg), ["Spiel (SDR) 2", "spiel (sdr)"]);
         assert_eq!(preset_names(&cfg), ["genau", "Nativ "]);
-        assert_eq!(file_names(&paths), ["config.json"]);
+        assert_eq!(file_names(&paths), ["config.json", "config.lock"]);
         let _ = fs::remove_dir_all(&paths.dir);
     }
 
@@ -1746,5 +2171,200 @@ mod tests {
         assert!(profile("Cinema", Some(true)).uses_hdr());
         assert!(!profile("HDR look in SDR", Some(false)).uses_hdr());
         assert!(!profile("HDR", None).uses_hdr());
+    }
+
+    #[test]
+    fn with_file_lock_fails_closed_when_locked_and_defaults_input_switch_off() {
+        let paths = temp_paths("lock-contention");
+        fs::create_dir_all(&paths.dir).unwrap();
+        let target = paths.dir.join("sample.json");
+        let lock_path = target.with_extension("lock");
+        let holder = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK,
+        };
+        use windows::Win32::System::IO::OVERLAPPED;
+        let mut ov = OVERLAPPED::default();
+        unsafe {
+            LockFileEx(
+                HANDLE(holder.as_raw_handle()),
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+            .unwrap();
+        }
+        let mut ran = false;
+        let err = with_file_lock(&target, || {
+            ran = true;
+            Ok(())
+        });
+        assert!(err.is_err());
+        assert!(!ran);
+        let mut ov2 = OVERLAPPED::default();
+        unsafe {
+            let _ = UnlockFileEx(HANDLE(holder.as_raw_handle()), 0, 1, 0, &mut ov2);
+        }
+        drop(holder);
+        with_file_lock(&target, || {
+            ran = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+
+        let m: MonitorDef = serde_json::from_str(
+            r#"{"Key":"m1","Name":"Test","Match":"TST","allow_input_switch":true}"#,
+        )
+        .unwrap();
+        assert!(!m.allow_input_switch);
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn default_with_monitors_caps_enables_hdr_only_when_supported() {
+        let mk = |key: &str, m: &str| MonitorDef {
+            key: key.into(),
+            name: key.into(),
+            match_str: m.into(),
+            primaries: None,
+            six_axis: false,
+            mode_signatures: Vec::new(),
+            ddc_delay_ms: 50,
+            brightness_min: 0,
+            brightness_max: 100,
+            allow_input_switch: false,
+        };
+        let sdr_only = AppConfig::default_with_monitors_caps(
+            vec![mk("m1", "AAA"), mk("m2", "BBB")],
+            &[false, false],
+        );
+        let hdr_prof = sdr_only.find_profile(PROFILE_HDR).unwrap();
+        assert_eq!(hdr_prof.settings["m1"].hdr, Some(false));
+        assert_eq!(hdr_prof.settings["m2"].hdr, Some(false));
+
+        let second_hdr = AppConfig::default_with_monitors_caps(
+            vec![mk("m1", "AAA"), mk("m2", "BBB")],
+            &[false, true],
+        );
+        let hdr_prof2 = second_hdr.find_profile(PROFILE_HDR).unwrap();
+        assert_eq!(hdr_prof2.settings["m1"].hdr, Some(false));
+        assert_eq!(hdr_prof2.settings["m2"].hdr, Some(true));
+    }
+
+    #[test]
+    fn adopt_monitor_from_probe_assigns_unique_key_and_rejects_duplicates() {
+        let mut cfg = AppConfig::default_with_monitors_caps(
+            vec![MonitorDef {
+                key: "demo".into(),
+                name: "Demo".into(),
+                match_str: "OLD1234".into(),
+                primaries: None,
+                six_axis: false,
+                mode_signatures: Vec::new(),
+                ddc_delay_ms: 50,
+                brightness_min: 0,
+                brightness_max: 100,
+                allow_input_switch: false,
+            }],
+            &[true],
+        );
+        let probe = crate::display::DisplayProbe {
+            id: "id-new".into(),
+            key: None,
+            name: "Demo Projector".into(),
+            gdi_name: r"\\.\DISPLAY3".into(),
+            target_id: 99,
+            match_id: "NEW5678".into(),
+            mode: "SDR".into(),
+            bits: 8,
+            hdr_supported: false,
+            hdr_on: false,
+            wcg_supported: false,
+            wcg_on: false,
+            policy_limited: false,
+            nvapi_status: "Unavailable".into(),
+            mhc2: None,
+            edid: crate::edid::parse_edid(&[]),
+            ddc: crate::display::DdcProbe {
+                responded: true,
+                cooling_down_secs: 0,
+                brightness: Some((50, 100)),
+                contrast: Some((50, 100)),
+                six_axis_codes: vec![0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E],
+            },
+            suggested_key: "demo".into(),
+            suggested_primaries: Primaries::SRGB,
+            suggested_six_axis: true,
+        };
+        let key = adopt_monitor_from_probe(&mut cfg, &probe).unwrap();
+        assert_eq!(key, "demo-2");
+        let added = cfg.monitors.iter().find(|m| m.key == "demo-2").unwrap();
+        assert!(!added.allow_input_switch);
+        assert!(added.six_axis);
+        let hdr_prof = cfg.find_profile(PROFILE_HDR).unwrap();
+        assert_eq!(hdr_prof.settings["demo-2"].hdr, Some(false));
+        assert!(adopt_monitor_from_probe(&mut cfg, &probe).is_err());
+
+        // Reject GDI fallback paths, short IDs, whitespace/control chars, and substring overlap.
+        let mut bad = probe.clone();
+        bad.match_id = r"\\.\DISPLAY3".into();
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+        bad.match_id = "AB".into();
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+        bad.match_id = "éa".into(); // 3 UTF-8 bytes, only 2 chars
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+        bad.match_id = "OLD1".into();
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+        bad.match_id = "OLD1234EXT".into();
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+        bad.match_id = "NEW 9999".into();
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+
+        // Control/BiDi chars are stripped from display name, and second HDR-capable monitor stays SDR
+        // when the HDR profile already has an HDR-enabled display.
+        let mut second_hdr = probe.clone();
+        second_hdr.match_id = "HDR9999".into();
+        second_hdr.name = "OLED\u{202E}\nDisplay".into();
+        second_hdr.hdr_supported = true;
+        let k2 = adopt_monitor_from_probe(&mut cfg, &second_hdr).unwrap();
+        let added2 = cfg.monitors.iter().find(|m| m.key == k2).unwrap();
+        assert_eq!(added2.name, "OLEDDisplay");
+        assert_eq!(
+            cfg.find_profile(PROFILE_HDR).unwrap().settings[&k2].hdr,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn read_config_for_probe_never_creates_or_backs_up_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "colorway-probe-ro-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AppPaths { dir: dir.clone() };
+        let cfg = paths.read_config_for_probe(Vec::new(), &[]).unwrap();
+        assert!(cfg.monitors.is_empty());
+        assert!(!dir.exists());
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(paths.config(), b"{not valid json").unwrap();
+        assert!(paths.read_config_for_probe(Vec::new(), &[]).is_err());
+        assert!(!dir.join("config.broken.json").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

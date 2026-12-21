@@ -22,7 +22,7 @@ pub struct Automation {
     path: String,
     result: String,
     url: String,
-    key: String,
+    pub(super) key: String,
     /// Under the Jellyfin fields.
     pub message: String,
 }
@@ -161,6 +161,7 @@ impl App {
                     general,
                 } => {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(widgets::rich(&app, theme::strong(), t.text));
                         widgets::cut_label(ui, &title, theme::label(), t.muted);
                     });
@@ -287,6 +288,7 @@ impl App {
                 );
                 controls(ui, 180.0);
                 if holding {
+                    ui.add_space(6.0);
                     widgets::tag(ui, None, "Holding");
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -487,7 +489,12 @@ impl App {
 
     /// Saves URL and key, then tries the connection.
     pub fn save_jellyfin(&mut self) {
-        let typed = self.automation.key.trim().to_string();
+        let url = self.automation.url.trim().to_string();
+        if let Err(e) = crate::jellyfin::validate_base_url(&url) {
+            self.automation.message = e;
+            return;
+        }
+        let mut typed = self.automation.key.trim().to_string();
         let key = if typed.is_empty() {
             Ok(None)
         } else {
@@ -496,7 +503,7 @@ impl App {
                 .map(Some)
                 .map_err(|e| format!("Encryption failed: {e}"))
         };
-        let url = self.automation.url.trim().to_string();
+        crate::winutil::zero_string(&mut typed);
         let saved = key.and_then(|key| {
             let has_key = key.is_some();
             self.save(|cfg| {
@@ -511,10 +518,12 @@ impl App {
             Ok(())
         });
         match saved {
-            // The typed key stays in the field.
-            Err(e) => self.automation.message = e,
+            Err(e) => {
+                crate::winutil::zero_string(&mut self.automation.key);
+                self.automation.message = e;
+            }
             Ok(()) => {
-                self.automation.key.clear();
+                crate::winutil::zero_string(&mut self.automation.key);
                 self.automation.message = "Testing connection…".into();
                 self.spawn(|backend| Event::JellyfinTested(backend.jellyfin_test()));
             }

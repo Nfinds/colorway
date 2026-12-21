@@ -1,7 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-label="Colorway">
-  <title>Colorway (24 px)</title>
-  <!-- Simplified drawing for 24 px, snapped to its own pixel grid. -->
-  <circle cx="12" cy="12" r="11.28" fill="#0B0B0C" stroke="#10936B" stroke-width="1.44"/>
-  <path fill="#FFFFFF" fill-rule="evenodd" d="M5 5 H19 V16 H5 Z M7 7 V14 L17 7 Z"/>
-  <path fill="#FFFFFF" d="M11 16 H13 V17 H16 V19 H8 V17 H11 Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-labelledby="t">
+  <title id="t">Colorway (24px Tray Icon)</title>
+  <!-- Dedicated pixel-snapped 24x24 variant: crisp integer geometry, bold emerald band, transparent outside rx=5 squircle. -->
+  <rect width="24" height="24" rx="5.2" fill="#0B0B0C"/>
+  <!-- Main white display bezel (18x12, x=3..21, y=4..16, centered cx=12) -->
+  <rect x="3" y="4" width="18" height="12" rx="1.5" fill="#FFFFFF"/>
+  <!-- Inner screen viewport: dark SDR left -->
+  <rect x="4.5" y="5.5" width="15" height="9" fill="#0B0B0C"/>
+  <!-- Crisp emerald S-curve calibration ribbon + lit white right third -->
+  <polygon points="6.5,14.5 11.5,5.5 17.5,5.5 12.5,14.5" fill="#10936B"/>
+  <polygon points="12.5,14.5 17.5,5.5 19.5,5.5 19.5,14.5" fill="#FFFFFF"/>
+  <!-- Centered pedestal (cx=12, 3px bottom margin) -->
+  <rect x="10.5" y="16" width="3" height="2" fill="#FFFFFF"/>
+  <rect x="7.5" y="18" width="9" height="2" rx="1" fill="#FFFFFF"/>
 </svg>

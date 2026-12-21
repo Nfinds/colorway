@@ -1,10 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Colorway">
-  <title>Colorway</title>
-  <!-- Ink disc, emerald ring as outer edge, transparent outside. -->
-  <circle cx="256" cy="256" r="240.64" fill="#0B0B0C" stroke="#10936B" stroke-width="30.72"/>
-  <!-- One screen, two looks: the tone curve splits it into a dark and a lit half. -->
-  <rect x="112" y="138" width="288" height="196" rx="24" fill="none" stroke="#FFFFFF" stroke-width="24"/>
-  <path d="M130 334 C262 334 250 138 382 138 H376 Q400 138 400 162 V310 Q400 334 376 334 Z" fill="#FFFFFF"/>
-  <path d="M234 340 H278 V376 H234 Z" fill="#FFFFFF"/>
-  <rect x="180" y="372" width="152" height="24" rx="12" fill="#FFFFFF"/>
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="t">
+  <title id="t">Colorway â€” Dual-Tone Display (v3 Finalist)</title>
+  <!-- NansiFinds Brand (2026-12-14): ink #0B0B0C tile (rx=108), white #FFFFFF, depth facet #24262A, emerald #10936B ~22% inside motif, no outer ring. -->
+  <!-- Optically centered on (256, 256) including compact +14/+14 architectural depth slab. -->
+  <rect width="512" height="512" rx="108" fill="#0B0B0C"/>
+  <!-- Architectural depth slab behind bezel and pedestal -->
+  <rect x="87" y="118" width="352" height="232" rx="28" fill="#24262A"/>
+  <rect x="237" y="344" width="52" height="38" fill="#24262A"/>
+  <rect x="175" y="388" width="176" height="26" rx="13" fill="#24262A"/>
+  <!-- Main sculpted white display bezel (cx=249, +14 slab -> combined cx=256) -->
+  <rect x="73" y="104" width="352" height="232" rx="28" fill="#FFFFFF"/>
+  <!-- Inner screen viewport: dark SDR left -->
+  <clipPath id="scr">
+    <rect x="105" y="136" width="288" height="168" rx="12"/>
+  </clipPath>
+  <rect x="105" y="136" width="288" height="168" rx="12" fill="#0B0B0C"/>
+  <g clip-path="url(#scr)">
+    <!-- Bold calibrated emerald S-curve band (~22% G/(G+W), readable even at 32px) -->
+    <path d="M126 312 C202 312 214 128 292 128 L402 128 L402 312 Z" fill="#10936B"/>
+    <!-- Pure white HDR/lit right third shifted past the emerald band -->
+    <path d="M236 312 C308 312 316 128 386 128 L402 128 L402 312 Z" fill="#FFFFFF"/>
+  </g>
+  <!-- Centered pedestal aligned to exact bezel axis (cx=249) -->
+  <rect x="223" y="336" width="52" height="38" fill="#FFFFFF"/>
+  <rect x="161" y="374" width="176" height="26" rx="13" fill="#FFFFFF"/>
 </svg>

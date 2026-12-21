@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Colorway hero</title>
+<style>
+  /* Source of assets/readme/hero-dark.png and assets/readme/hero-light.png (1600 x 860).
+     Open with ?light for the light variant. Flat #0B0B0C / #FFFFFF grounds — zero radial glow. */
+  :root {
+    --ground: #0B0B0C;
+    --ink: #F4F4F5;
+    --ink-2: #A4A7AE;
+    --accent: #10936B;
+    --accent-text: #2BD29A;
+    --line: rgba(255, 255, 255, 0.10);
+    --frame-border: rgba(255, 255, 255, 0.14);
+  }
+  .light {
+    --ground: #FFFFFF;
+    --ink: #0B0B0C;
+    --ink-2: #48484E;
+    --accent: #0A7A58;
+    --accent-text: #0A7A58;
+    --line: rgba(11, 11, 12, 0.12);
+    --frame-border: rgba(11, 11, 12, 0.14);
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { width: 1600px; height: 860px; background: var(--ground); overflow: hidden; }
+  body {
+    color: var(--ink);
+    font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", sans-serif;
+    display: grid;
+    grid-template-columns: 540px minmax(0, 1fr);
+    column-gap: 48px;
+    align-items: center;
+    padding: 0 64px;
+  }
+  .copy { display: flex; flex-direction: column; gap: 28px; }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    font-size: 28px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+  }
+  .brand img {
+    width: 56px;
+    height: 56px;
+    border-radius: 12px;
+    display: block;
+    outline: 1px solid var(--line);
+    outline-offset: -1px;
+  }
+  .brand .pill {
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--accent-text);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 4px 12px;
+    margin-left: 2px;
+  }
+  h1 {
+    font-size: 68px;
+    line-height: 1.02;
+    letter-spacing: -0.036em;
+    font-weight: 700;
+  }
+  h1 .muted { color: var(--ink-2); }
+  .lede {
+    font-size: 22px;
+    line-height: 1.44;
+    color: var(--ink-2);
+    max-width: 560px;
+  }
+  .stats {
+    display: flex;
+    gap: 36px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+  }
+  .stats div { display: flex; flex-direction: column; gap: 3px; }
+  .stats b {
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    font-variant-numeric: tabular-nums;
+  }
+  .stats b.a { color: var(--accent-text); }
+  .stats span { font-size: 15px; color: var(--ink-2); }
+  .stage {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+  }
+  .shot {
+    width: 100%;
+    height: auto;
+    display: block;
+    border-radius: 12px;
+    border: 1px solid var(--frame-border);
+  }
+</style>
+</head>
+<body>
+  <div class="copy">
+    <div class="brand">
+      <img src="../../assets/icon.svg" alt="Colorway icon">
+      <div>Colorway</div>
+      <span class="pill" id="ver">v1.5.0</span>
+    </div>
+    <h1>The right picture.<br><span class="muted">For every app.</span></h1>
+    <p class="lede">HDR, GPU color, ICC profiles and monitor DDC/CI settings in one Windows 11 profile — switched automatically by foreground app or Jellyfin playback.</p>
+    <div class="stats">
+      <div><b class="a" id="sz">4.40 MiB</b><span>single portable exe</span></div>
+      <div><b>0</b><span>telemetry · accounts</span></div>
+      <div><b>8 MCP</b><span>bounded tools</span></div>
+    </div>
+  </div>
+  <div class="stage">
+    <img class="shot" id="shot" src="../img/displays-dark.png" alt="Colorway Command Desk displays view">
+  </div>
+<script>
+  const p = new URLSearchParams(location.search);
+  const light = p.has("light");
+  if (light) {
+    document.documentElement.classList.add("light");
+    document.getElementById("shot").src = "../img/displays-light.png";
+  }
+  const ver = p.get("v");
+  if (ver) document.getElementById("ver").textContent = ver;
+  const sz = p.get("sz");
+  if (sz) document.getElementById("sz").textContent = sz;
+</script>
+</body>
+</html>

@@ -2,10 +2,13 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::OnceLock;
 
-use windows::core::{PCSTR, PCWSTR};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::core::PCSTR;
+use windows::Win32::System::LibraryLoader::GetProcAddress;
 
 use crate::color_math::{build_lut_buffer, ColorAdjust, Mat3, LUT_SIZE};
+use crate::winutil::load_system_dll;
+
+const _: () = assert!(std::mem::size_of::<*const c_void>() == 8);
 
 // Undocumented NVAPI interface IDs (same layout as novideo_srgb / NVIDIA display CSC)
 const ID_INITIALIZE: u32 = 0x0150E828;
@@ -105,8 +108,7 @@ static NVAPI: OnceLock<Option<NvApi>> = OnceLock::new();
 fn api() -> Option<&'static NvApi> {
     NVAPI
         .get_or_init(|| unsafe {
-            let dll: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-            let module = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+            let module = load_system_dll("nvapi64.dll")?;
             let qi_ptr = GetProcAddress(module, PCSTR(c"nvapi_QueryInterface".as_ptr().cast()))?;
             let qi: QueryInterfaceFn = std::mem::transmute(qi_ptr);
 
@@ -150,8 +152,11 @@ pub fn error_text(status: i32) -> String {
             let mut buf = [0i8; 64];
             unsafe {
                 if f(status, buf.as_mut_ptr()) == 0 {
-                    if let Ok(s) = CStr::from_ptr(buf.as_ptr()).to_str() {
-                        return format!("{status} ({s})");
+                    let bytes: Vec<u8> = buf.iter().map(|&b| b as u8).collect();
+                    if let Ok(cstr) = CStr::from_bytes_until_nul(&bytes) {
+                        if let Ok(s) = cstr.to_str() {
+                            return format!("{status} ({s})");
+                        }
                     }
                 }
             }
@@ -210,6 +215,9 @@ pub fn read_matrix(display_id: u32) -> Option<[f32; 12]> {
     if rc != 0 || c.monitor_color_space == 0 || c.use_matrix1 == 0 {
         return None;
     }
+    if !c.matrix1.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     Some(c.matrix1)
 }
 
@@ -217,7 +225,9 @@ pub fn matrix_equals(current: Option<&[f32; 12]>, wanted: &Mat3) -> bool {
     let Some(cur) = current else { return false };
     for i in 0..3 {
         for j in 0..3 {
-            if ((cur[i * 4 + j] as f64) - wanted[i][j]).abs() > 1e-3 {
+            let cv = cur[i * 4 + j] as f64;
+            let wv = wanted[i][j];
+            if !cv.is_finite() || !wv.is_finite() || (cv - wv).abs() > 1e-3 {
                 return false;
             }
         }
@@ -229,11 +239,65 @@ pub fn disable(display_id: u32) -> Result<(), (i32, String)> {
     let a = api().ok_or((-1, "NVAPI not available".to_string()))?;
     let mut c = Csc::new(CSC_V1);
     c.content_color_space = 2;
-    let rc = unsafe { (a.set_csc)(display_id, &mut c) };
-    if rc == 0 {
+    let mut rc = unsafe { (a.set_csc)(display_id, &mut c) };
+    // On R590+/R620 drivers, clearing via content=2/monitor=0 may return -104;
+    // try the driver's canonical neutral/inactive tuple (12/12, matrices disabled).
+    if rc == NVAPI_NOT_SUPPORTED {
+        let mut c2 = Csc::new(CSC_V1);
+        c2.content_color_space = 12;
+        c2.monitor_color_space = 12;
+        rc = unsafe { (a.set_csc)(display_id, &mut c2) };
+    }
+    if rc == 0 || (rc == NVAPI_NOT_SUPPORTED && matches!(query_active(display_id), Ok((false, _))))
+    {
         Ok(())
     } else {
         Err((rc, format!("Turn off: {}", error_text(rc))))
+    }
+}
+
+const CSC_BREAKER_LIMIT: u32 = 3;
+static CSC_FAILURES: OnceLock<std::sync::Mutex<std::collections::HashMap<u32, u32>>> =
+    OnceLock::new();
+
+fn csc_map() -> &'static std::sync::Mutex<std::collections::HashMap<u32, u32>> {
+    CSC_FAILURES.get_or_init(Default::default)
+}
+
+/// Returns `true` if the session circuit breaker disabled undocumented NVAPI CSC calls
+/// for `display_id` after repeated unexpected driver errors.
+pub fn circuit_tripped_for(display_id: u32) -> bool {
+    csc_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&display_id).copied())
+        .is_some_and(|n| n >= CSC_BREAKER_LIMIT)
+}
+
+/// Returns `true` if any display's CSC circuit breaker is currently tripped.
+pub fn circuit_tripped() -> bool {
+    csc_map()
+        .lock()
+        .ok()
+        .is_some_and(|m| m.values().any(|&n| n >= CSC_BREAKER_LIMIT))
+}
+
+/// Resets CSC circuit breakers (e.g. after config reload or driver update).
+pub fn reset_circuit() {
+    if let Ok(mut m) = csc_map().lock() {
+        m.clear();
+    }
+}
+
+fn record_csc_result(display_id: u32, rc: i32) {
+    let Ok(mut m) = csc_map().lock() else {
+        return;
+    };
+    if rc == 0 {
+        m.remove(&display_id);
+    } else if rc != NVAPI_NOT_SUPPORTED {
+        let entry = m.entry(display_id).or_insert(0);
+        *entry = entry.saturating_add(1);
     }
 }
 
@@ -245,13 +309,16 @@ pub fn apply(
     matrix: &Mat3,
     lut: Option<&ColorAdjust>,
 ) -> Result<(), (i32, String)> {
+    if circuit_tripped_for(display_id) {
+        return Err((
+            -2,
+            "NVAPI CSC paused for this display after repeated driver errors (reload config to retry)"
+                .into(),
+        ));
+    }
     let a = api().ok_or((-1, "NVAPI not available".to_string()))?;
-    let use_lut = lut.map(|x| x.needs_lut()).unwrap_or(false);
-    let lut_buf = if use_lut {
-        Some(build_lut_buffer(lut.unwrap()))
-    } else {
-        None
-    };
+    let lut_buf = lut.filter(|x| x.needs_lut()).map(build_lut_buffer);
+    let use_lut = lut_buf.is_some();
 
     let build_struct = || {
         let mut c = Csc::new(if use_lut { CSC_V2 } else { CSC_V1 });
@@ -275,14 +342,35 @@ pub fn apply(
 
     let mut c = build_struct();
     let mut rc = unsafe { (a.set_csc)(display_id, &mut c) };
+    let first_rc = rc;
 
     // On some newer NVIDIA drivers, overwriting an active CSC returns -104;
     // try disabling first once if CSC was active and re-apply.
-    if rc == NVAPI_NOT_SUPPORTED && is_active(display_id).0 && disable(display_id).is_ok() {
-        let mut c2 = build_struct();
-        rc = unsafe { (a.set_csc)(display_id, &mut c2) };
+    if rc == NVAPI_NOT_SUPPORTED && is_active(display_id).0 {
+        match disable(display_id) {
+            Ok(()) => {
+                let mut c2 = build_struct();
+                rc = unsafe { (a.set_csc)(display_id, &mut c2) };
+            }
+            Err((off_rc, off_err)) => {
+                record_csc_result(display_id, off_rc);
+                let out_rc = if off_rc != NVAPI_NOT_SUPPORTED {
+                    off_rc
+                } else {
+                    first_rc
+                };
+                return Err((
+                    out_rc,
+                    format!(
+                        "Set: {} (clear before retry failed: {off_err})",
+                        error_text(first_rc)
+                    ),
+                ));
+            }
+        }
     }
 
+    record_csc_result(display_id, rc);
     if rc == 0 {
         Ok(())
     } else {
@@ -305,13 +393,21 @@ pub fn ensure_dither_8bit_temporal(display_id: u32) -> Result<Option<String>, St
         ..Default::default()
     };
     unsafe {
-        if get_d(display_id, &mut d) == 0 && d.state == 1 && d.bits == 1 && d.mode == 4 {
-            return Ok(None);
+        if get_d(display_id, &mut d) == 0 {
+            if d.state == 1 && d.bits == 1 && d.mode == 4 {
+                return Ok(None);
+            }
+            if d.bits_caps != 0 && (d.bits_caps & (1 << 1)) == 0 {
+                return Ok(None);
+            }
+            if d.mode_caps != 0 && (d.mode_caps & (1 << 4)) == 0 {
+                return Ok(None);
+            }
         }
         let mut gpu: *mut c_void = std::ptr::null_mut();
         let mut output_id: u32 = 0;
         let rc = gpu_out(display_id, &mut gpu, &mut output_id);
-        if rc != 0 {
+        if rc != 0 || gpu.is_null() {
             return Err(format!("Dithering (GPU/output): {}", error_text(rc)));
         }
         let mut gpu_id: u32 = 0;
@@ -334,6 +430,15 @@ mod tests {
     use std::mem::{offset_of, size_of};
 
     #[test]
+    fn matrix_equals_rejects_nan() {
+        let mut cur = [0.0f32; 12];
+        cur[0] = f32::NAN;
+        cur[5] = 1.0;
+        cur[10] = 1.0;
+        assert!(!matrix_equals(Some(&cur), &crate::color_math::IDENTITY));
+    }
+
+    #[test]
     fn csc_struct_layout_matches_nvapi_abi() {
         assert_eq!(offset_of!(Csc, matrix1), 24);
         assert_eq!(offset_of!(Csc, use_matrix2), 72);
@@ -341,5 +446,31 @@ mod tests {
         assert_eq!(offset_of!(Csc, degamma), 128);
         assert_eq!(size_of::<Csc>(), 0xA0); // 160 bytes = CSC_V2 low word
         assert_eq!(size_of::<Dither>(), 0x18); // 24 bytes = DITHER_V1 low word
+    }
+
+    #[test]
+    fn csc_circuit_breaker_trips_only_on_unexpected_errors() {
+        reset_circuit();
+        let d1 = 0x1001;
+        let d2 = 0x1002;
+        record_csc_result(d1, NVAPI_NOT_SUPPORTED);
+        record_csc_result(d1, NVAPI_NOT_SUPPORTED);
+        record_csc_result(d1, NVAPI_NOT_SUPPORTED);
+        assert!(!circuit_tripped_for(d1));
+        record_csc_result(d1, -1);
+        record_csc_result(d1, -1);
+        assert!(!circuit_tripped_for(d1));
+        record_csc_result(d1, 0);
+        assert!(!circuit_tripped_for(d1));
+        for _ in 0..CSC_BREAKER_LIMIT {
+            record_csc_result(d1, -5);
+        }
+        assert!(circuit_tripped_for(d1));
+        assert!(!circuit_tripped_for(d2));
+        assert!(circuit_tripped());
+        let err = apply(d1, &crate::color_math::IDENTITY, None).unwrap_err();
+        assert_eq!(err.0, -2);
+        reset_circuit();
+        assert!(!circuit_tripped());
     }
 }

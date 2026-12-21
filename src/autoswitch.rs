@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
@@ -76,11 +77,12 @@ pub enum SwitchReason {
 }
 
 impl SwitchReason {
-    /// The wording in log.txt for a switch of the automatic.
+    /// The wording in log.txt for a switch of the automatic. Media titles are redacted.
     pub fn log_text(&self) -> String {
         match self {
             Self::Rule { rule, app } => format!("{rule}: {app}"),
             Self::Default => "no game or movie in the foreground".into(),
+            Self::Jellyfin { range, .. } => format!("Jellyfin playback ({range})"),
             other => other.to_string(),
         }
     }
@@ -149,6 +151,8 @@ pub struct AutoSwitch {
     /// Windows that matched a rule, the one that matched last at the end.
     matched: Vec<Matched>,
     jellyfin: Arc<JellyfinWatch>,
+    /// Temporary runtime-only pause deadline (`SystemTime` stays accurate across standby/hibernate).
+    pause_until: Option<std::time::SystemTime>,
 }
 
 impl AutoSwitch {
@@ -167,7 +171,47 @@ impl AutoSwitch {
             last_app: None,
             matched: Vec::new(),
             jellyfin,
+            pause_until: None,
         }
+    }
+
+    /// Temporarily pauses automatic switching for `1..=480` minutes without changing `auto.enabled`.
+    /// Passing `0` clears the pause immediately.
+    pub fn pause_for_minutes(&mut self, minutes: u64, now: std::time::SystemTime) {
+        if minutes == 0 {
+            self.pause_until = None;
+            return;
+        }
+        let clamped = minutes.clamp(1, 480);
+        self.pause_until = Some(now + std::time::Duration::from_secs(clamped * 60));
+        self.reset();
+    }
+
+    pub fn has_pause(&self) -> bool {
+        self.pause_until.is_some()
+    }
+
+    pub fn pause_remaining_secs(&mut self, now: std::time::SystemTime) -> u64 {
+        let Some(until) = self.pause_until else {
+            return 0;
+        };
+        let max_pause = std::time::Duration::from_secs(480 * 60);
+        match until.duration_since(now) {
+            Ok(d) if d <= max_pause && !d.is_zero() => (d.as_millis() as u64).div_ceil(1000),
+            Ok(d) if d > max_pause => {
+                // Guard against backwards system-clock jumps freezing auto-switch indefinitely.
+                self.pause_until = None;
+                0
+            }
+            _ => {
+                self.pause_until = None;
+                0
+            }
+        }
+    }
+
+    pub fn is_paused(&mut self, now: std::time::SystemTime) -> bool {
+        self.pause_remaining_secs(now) > 0
     }
 
     pub fn refresh_monitor(&mut self, cfg: &AppConfig, displays: &[Display]) {
@@ -399,6 +443,9 @@ impl AutoSwitch {
         cfg: &AppConfig,
         active_profile: Option<&str>,
     ) -> Option<(String, SwitchReason)> {
+        if self.is_paused(std::time::SystemTime::now()) {
+            return None;
+        }
         let hwnd = unsafe { GetForegroundWindow() };
         let front = self.app_window(hwnd);
         self.note_app_window(front);
@@ -582,6 +629,20 @@ fn short(s: &str) -> String {
     }
 }
 
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
 /// Checks in a SINGLE EnumWindows pass whether any matching client process has a visible,
 /// non-minimized, titled window on `target_gdi`. Zero system-wide process snapshots!
 fn client_visible_on_monitor(clients: &[String], target_gdi: &str) -> bool {
@@ -595,7 +656,7 @@ fn client_visible_on_monitor(clients: &[String], target_gdi: &str) -> bool {
     }
     unsafe extern "system" fn enum_cb(hwnd: HWND, data: LPARAM) -> BOOL {
         let ctx = &mut *(data.0 as *mut Ctx<'_>);
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || is_cloaked(hwnd) {
             return BOOL(1);
         }
         if GetWindowTextLengthW(hwnd) == 0 {
@@ -660,7 +721,10 @@ fn process_image_path(pid: u32) -> String {
 fn open_window_title(window: isize, pid: u32, target_gdi: &str) -> Option<String> {
     let hwnd = HWND(window as *mut _);
     unsafe {
-        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+        if !IsWindow(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_cloaked(hwnd)
         {
             return None;
         }
@@ -1600,6 +1664,10 @@ mod tests {
                 primaries: None,
                 six_axis: false,
                 mode_signatures: Vec::new(),
+                ddc_delay_ms: 50,
+                brightness_min: 0,
+                brightness_max: 100,
+                allow_input_switch: false,
             }),
             edid_primaries: None,
         }
@@ -1635,5 +1703,38 @@ mod tests {
         for ms in [0, 60_000] {
             assert_eq!(s.see(ms, "Desktop", GAME, "game.exe"), None);
         }
+    }
+
+    #[test]
+    fn jellyfin_log_text_redacts_media_title() {
+        let r = SwitchReason::Jellyfin {
+            title: "Private Secret Film".into(),
+            range: "HDR10".into(),
+        };
+        let log = r.log_text();
+        assert_eq!(log, "Jellyfin playback (HDR10)");
+        assert!(!log.contains("Secret"));
+    }
+
+    #[test]
+    fn pause_timer_uses_system_time_and_clamps_bounds() {
+        let mut s = Sim::new();
+        let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        s.auto.pause_for_minutes(30, t0);
+        assert!(s.auto.is_paused(t0));
+        assert_eq!(s.auto.pause_remaining_secs(t0), 1800);
+        assert!(!s.auto.is_paused(t0 + std::time::Duration::from_secs(1801)));
+        // Clamp huge values to 480 min (8 h).
+        s.auto.pause_for_minutes(9999, t0);
+        assert_eq!(s.auto.pause_remaining_secs(t0), 480 * 60);
+        // Zero clears pause immediately.
+        s.auto.pause_for_minutes(0, t0);
+        assert!(!s.auto.is_paused(t0));
+        // Backwards clock jump exceeding 480 min must clear the pause instead of freezing auto-switch.
+        s.auto.pause_for_minutes(30, t0);
+        assert!(s.auto.has_pause());
+        let far_past = t0 - std::time::Duration::from_secs(481 * 60);
+        assert!(!s.auto.is_paused(far_past));
+        assert!(!s.auto.has_pause());
     }
 }

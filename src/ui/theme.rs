@@ -48,7 +48,7 @@ impl Tokens {
             surface_2: hex(0x1A1A1D),
             surface_3: hex(0x242428),
             edge: hex(0x28282B),
-            edge_strong: hex(0x3C3C3D),
+            edge_strong: hex(0x66666C),
             text: hex(0xF4F4F5),
             muted: hex(0xB0B0B6),
             faint: hex(0x8E8E95),
@@ -69,11 +69,11 @@ impl Tokens {
             surface_2: hex(0xEFEFF1),
             surface_3: hex(0xE5E5E8),
             edge: hex(0xE2E2E5),
-            edge_strong: hex(0xC2C2C7),
+            edge_strong: hex(0x86868E),
             text: hex(0x0B0B0C),
             muted: hex(0x48484E),
             faint: hex(0x606067),
-            accent: hex(0x10936B),
+            accent: hex(0x0A7A58),
             action: hex(0x0B0B0C),
             action_hover: hex(0x2A2A2E),
             action_pressed: hex(0x3C3C3D),
@@ -260,6 +260,20 @@ fn visuals(t: Tokens, dark: bool) -> Visuals {
     v
 }
 
+/// Switches theme instantly (no CSS/egui fade flash). `None` follows Windows.
+pub fn set_theme_pref(ctx: &egui::Context, forced: Option<Theme>) {
+    ctx.set_theme(match forced {
+        Some(Theme::Dark) => ThemePreference::Dark,
+        Some(Theme::Light) => ThemePreference::Light,
+        None => ThemePreference::System,
+    });
+    ctx.all_styles_mut(|style| {
+        // Keep hover/control motion crisp without theme transition lag.
+        style.visuals.window_shadow = Shadow::NONE;
+    });
+    ctx.request_repaint();
+}
+
 /// Fonts, text styles and both themes. `forced` overrides the theme of Windows.
 pub fn install(ctx: &egui::Context, forced: Option<Theme>) {
     let (fonts, icons) = fonts();
@@ -300,4 +314,53 @@ pub fn install(ctx: &egui::Context, forced: Option<Theme>) {
         style.interaction.selectable_labels = false;
         style.animation_time = if motion() { 0.12 } else { 0.0 };
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rel_lum(c: Color32) -> f64 {
+        let ch = |v: u8| {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (la, lb) = (rel_lum(a), rel_lum(b));
+        let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn non_text_control_borders_and_accent_meet_wcag_3_to_1() {
+        let d = Tokens::dark();
+        assert!(
+            contrast(d.edge_strong, d.surface_2) >= 3.0,
+            "dark edge_strong contrast: {:.2}",
+            contrast(d.edge_strong, d.surface_2)
+        );
+        assert!(
+            contrast(d.accent, d.surface_3) >= 3.0,
+            "dark accent contrast: {:.2}",
+            contrast(d.accent, d.surface_3)
+        );
+        let l = Tokens::light();
+        assert!(
+            contrast(l.edge_strong, l.surface_2) >= 3.0,
+            "light edge_strong contrast: {:.2}",
+            contrast(l.edge_strong, l.surface_2)
+        );
+        assert!(
+            contrast(l.accent, l.surface_3) >= 3.0,
+            "light accent contrast: {:.2}",
+            contrast(l.accent, l.surface_3)
+        );
+    }
 }

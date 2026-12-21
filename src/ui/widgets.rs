@@ -208,6 +208,7 @@ impl<'a> Btn<'a> {
     }
 
     /// Small text at the right end, for a shortcut.
+    #[allow(dead_code)]
     pub fn trailing(mut self, words: &'a str) -> Self {
         self.trailing = Some(words);
         self
@@ -226,6 +227,7 @@ impl<'a> Btn<'a> {
         self
     }
 
+    #[allow(dead_code)]
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
         self
@@ -403,10 +405,17 @@ pub fn toggle_row(ui: &mut Ui, on: bool, words: &str, below: &str, width: f32) -
 
 /// Rounds to the step and keeps the value in the range.
 pub fn snap(value: f64, min: f64, max: f64, step: f64) -> f64 {
-    let steps = ((value - min) / step).round();
-    let snapped = min + steps * step;
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+    if !value.is_finite() || !lo.is_finite() || !hi.is_finite() {
+        return lo;
+    }
+    if !step.is_finite() || step <= 0.0 || (hi - lo) <= 0.0 {
+        return value.clamp(lo, hi);
+    }
+    let steps = ((value - lo) / step).round();
+    let snapped = lo + steps * step;
     // Away with the noise of binary fractions.
-    ((snapped * 1000.0).round() / 1000.0).clamp(min, max)
+    ((snapped * 1000.0).round() / 1000.0).clamp(lo, hi)
 }
 
 pub struct Range {
@@ -433,15 +442,17 @@ pub fn slider(
     };
     let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width.max(48.0), CONTROL), sense);
     let old = *value;
-    let (left, right) = (rect.left() + 8.0, rect.right() - 8.0);
     let span = range.max - range.min;
-    if enabled {
+    let movable = enabled && span.is_finite() && span > 0.0;
+    let (left, right) = (rect.left() + 8.0, rect.right() - 8.0);
+    if movable {
         if response.drag_started() || response.clicked() {
             response.request_focus();
         }
         if response.is_pointer_button_down_on() || response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
-                let at = f64::from(((pos.x - left) / (right - left)).clamp(0.0, 1.0));
+                let track_w = (right - left).max(1.0);
+                let at = f64::from(((pos.x - left) / track_w).clamp(0.0, 1.0));
                 *value = snap(range.min + at * span, range.min, range.max, range.step);
             }
         }
@@ -481,21 +492,25 @@ pub fn slider(
         response.mark_changed();
     }
 
-    let at = ((*value - range.min) / span).clamp(0.0, 1.0) as f32;
+    let at = if span.is_finite() && span > 0.0 && value.is_finite() {
+        ((*value - range.min) / span).clamp(0.0, 1.0) as f32
+    } else {
+        0.5
+    };
     let x = egui::lerp(left..=right, at);
     let y = rect.center().y;
     let painter = ui.painter();
     let track = Rect::from_min_max(egui::pos2(left, y - 2.0), egui::pos2(right, y + 2.0));
-    painter.rect_filled(track, Rounding::same(2.0), faded(t.edge_strong, enabled));
+    painter.rect_filled(track, Rounding::same(2.0), faded(t.edge_strong, movable));
     let filled = Rect::from_min_max(track.min, egui::pos2(x, y + 2.0));
-    painter.rect_filled(filled, Rounding::same(2.0), faded(t.text, enabled));
+    painter.rect_filled(filled, Rounding::same(2.0), faded(t.text, movable));
     painter.circle_filled(egui::pos2(x, y), 8.0, t.bg);
-    painter.circle_filled(egui::pos2(x, y), 5.0, faded(t.text, enabled));
+    painter.circle_filled(egui::pos2(x, y), 5.0, faded(t.text, movable));
     if response.has_focus() {
         painter.circle_stroke(egui::pos2(x, y), 10.0, Stroke::new(2.0_f32, t.accent));
     }
     let shown = *value;
-    response.widget_info(|| WidgetInfo::slider(enabled, shown, words));
+    response.widget_info(|| WidgetInfo::slider(movable, shown, words));
     response
 }
 
@@ -550,9 +565,16 @@ pub fn slider_row(
             theme::number().resolve(ui.style()),
             t.muted,
         );
+        let reset = number
+            .on_hover_text("Double-click to reset")
+            .double_clicked()
+            || (response.has_focus()
+                && ui.input(|i| {
+                    i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete)
+                }));
         SliderRow {
             changed,
-            reset: number.double_clicked(),
+            reset,
             response,
         }
     })
@@ -748,6 +770,7 @@ pub fn chip(ui: &mut Ui, words: &str, selected: bool) -> Response {
 pub fn notice(ui: &mut Ui, c: char, color: Color32, words: impl Into<String>) {
     let t = tokens(ui);
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         glyph(ui, c, 16.0, color);
         text(ui, words, theme::body(), t.text);
     });
@@ -757,6 +780,7 @@ pub fn notice(ui: &mut Ui, c: char, color: Color32, words: impl Into<String>) {
 pub fn error(ui: &mut Ui, words: impl Into<String>) {
     let t = tokens(ui);
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         glyph(ui, icon::ERROR, 14.0, t.danger);
         text(ui, words, theme::label(), t.danger);
     });

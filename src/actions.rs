@@ -33,6 +33,9 @@ pub struct Live {
     pub last_switch: Option<LastSwitch>,
     /// The app that keeps the active profile ("Keep while running"), if one does.
     pub held_by: Option<String>,
+    /// Remaining temporary pause duration in seconds, if auto switch is paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_remaining_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,6 +114,7 @@ const ACTION: &str = "action ";
 pub enum Action {
     Apply { profile: String },
     SetAuto { on: bool },
+    PauseAuto { minutes: u64 },
     Assign { app: String, profile: String },
     Unassign { app: String },
     SetHold { app: String, on: bool },
@@ -136,6 +140,8 @@ pub enum Followup {
     Apply(String),
     /// The auto switch was turned on or off.
     Auto(bool),
+    /// Temporarily pause auto switch (`0` clears the pause).
+    Pause(u64),
     /// The assignment of this app changed.
     Rules(String),
 }
@@ -159,6 +165,19 @@ pub fn perform(engine: &Engine, action: &Action) -> Result<(String, Followup), S
                 .map_err(|e| format!("Auto switch not changed: {e}"))?;
             let state = if *on { "on" } else { "off" };
             Ok((format!("Auto switch is {state}."), Followup::Auto(*on)))
+        }
+        Action::PauseAuto { minutes } => {
+            if *minutes > 480 {
+                return Err("minutes must be between 0 and 480.".into());
+            }
+            if *minutes == 0 {
+                Ok(("Auto switch pause cleared.".into(), Followup::Pause(0)))
+            } else {
+                Ok((
+                    format!("Auto switch paused for {minutes} minutes."),
+                    Followup::Pause(*minutes),
+                ))
+            }
         }
         Action::Assign { app, profile } => {
             let done = engine.try_change_config(|cfg| {
@@ -263,6 +282,7 @@ pub fn palette(snap: &Snapshot, tray_running: bool) -> Vec<Entry> {
 pub enum Kind {
     Text,
     Flag,
+    Integer,
 }
 
 pub struct Param {
@@ -291,10 +311,16 @@ const APP: Param = Param {
     about: "File name of the program, for example game.exe",
 };
 
-pub const TOOLS: [Tool; 6] = [
+pub const TOOLS: [Tool; 8] = [
     Tool {
         name: "get_status",
         about: "Active profile, auto switch, app assignments, last switch and the state of the displays",
+        params: &[],
+        read_only: true,
+    },
+    Tool {
+        name: "get_display_info",
+        about: "Anonymized EDID primaries, checksum status and CTA-861.3 HDR metadata (no serial numbers)",
         params: &[],
         read_only: true,
     },
@@ -321,6 +347,16 @@ pub const TOOLS: [Tool; 6] = [
         read_only: false,
     },
     Tool {
+        name: "pause_auto",
+        about: "Temporarily pause automatic profile switching (0 clears pause, max 480 minutes)",
+        params: &[Param {
+            name: "minutes",
+            kind: Kind::Integer,
+            about: "Minutes to pause (0..=480)",
+        }],
+        read_only: false,
+    },
+    Tool {
         name: "assign_app",
         about: "Use a profile whenever this program is in front",
         params: &[APP, PROFILE],
@@ -338,6 +374,7 @@ pub const TOOLS: [Tool; 6] = [
 #[derive(Debug, PartialEq)]
 pub enum Request {
     Status,
+    DisplayInfo,
     Profiles,
     Do(Action),
 }
@@ -355,11 +392,13 @@ pub fn tool_request(tool: &Tool, args: &Map<String, Value>) -> Result<Request, S
             (_, None) => return Err(format!("{}: \"{}\" is missing.", tool.name, p.name)),
             (Kind::Text, Some(v)) => v.as_str().is_some_and(|s| !s.is_empty()),
             (Kind::Flag, Some(v)) => v.is_boolean(),
+            (Kind::Integer, Some(v)) => v.as_u64().is_some(),
         };
         if !fits {
             let kind = match p.kind {
                 Kind::Text => "a non-empty string",
                 Kind::Flag => "true or false",
+                Kind::Integer => "a non-negative integer",
             };
             return Err(format!("{}: \"{}\" must be {kind}.", tool.name, p.name));
         }
@@ -372,6 +411,7 @@ pub fn tool_request(tool: &Tool, args: &Map<String, Value>) -> Result<Request, S
     };
     Ok(match tool.name {
         "get_status" => Request::Status,
+        "get_display_info" => Request::DisplayInfo,
         "list_profiles" => Request::Profiles,
         "apply_profile" => Request::Do(Action::Apply {
             profile: text("profile"),
@@ -379,6 +419,13 @@ pub fn tool_request(tool: &Tool, args: &Map<String, Value>) -> Result<Request, S
         "set_auto_switch" => Request::Do(Action::SetAuto {
             on: args.get("enabled") == Some(&Value::Bool(true)),
         }),
+        "pause_auto" => {
+            let minutes = args.get("minutes").and_then(Value::as_u64).unwrap_or(0);
+            if minutes > 480 {
+                return Err("pause_auto: \"minutes\" must be between 0 and 480.".into());
+            }
+            Request::Do(Action::PauseAuto { minutes })
+        }
         "assign_app" => Request::Do(Action::Assign {
             app: text("app"),
             profile: text("profile"),
@@ -417,6 +464,7 @@ mod tests {
                 profile: "A \"b\"\nc".into(),
             },
             Action::SetAuto { on: false },
+            Action::PauseAuto { minutes: 30 },
             Action::Assign {
                 app: "game.exe".into(),
                 profile: PROFILE_HDR.into(),
@@ -478,6 +526,12 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.contains("Nope") && error.contains(PROFILE_HDR));
+
+        let (_, next) = run(Action::PauseAuto { minutes: 45 }).unwrap();
+        assert_eq!(next, Followup::Pause(45));
+        let (_, next) = run(Action::PauseAuto { minutes: 0 }).unwrap();
+        assert_eq!(next, Followup::Pause(0));
+        assert!(run(Action::PauseAuto { minutes: 481 }).is_err());
 
         run(Action::SetAuto { on: false }).unwrap();
         assert!(!engine.auto_enabled());
@@ -570,10 +624,26 @@ mod tests {
     #[test]
     fn every_tool_turns_into_a_request() {
         assert_eq!(call("get_status", json!({})), Ok(Request::Status));
+        assert_eq!(
+            call("get_display_info", json!({})),
+            Ok(Request::DisplayInfo)
+        );
         assert_eq!(call("list_profiles", json!({})), Ok(Request::Profiles));
         assert_eq!(
             call("set_auto_switch", json!({"enabled": false})),
             Ok(Request::Do(Action::SetAuto { on: false }))
+        );
+        assert_eq!(
+            call("pause_auto", json!({"minutes": 30})),
+            Ok(Request::Do(Action::PauseAuto { minutes: 30 }))
+        );
+        assert_eq!(
+            call("pause_auto", json!({"minutes": 0})),
+            Ok(Request::Do(Action::PauseAuto { minutes: 0 }))
+        );
+        assert_eq!(
+            call("pause_auto", json!({"minutes": 480})),
+            Ok(Request::Do(Action::PauseAuto { minutes: 480 }))
         );
         assert_eq!(
             call("assign_app", json!({"app": "a.exe", "profile": "P"})),
@@ -602,6 +672,10 @@ mod tests {
             ("apply_profile", json!({"profile": 1})),
             ("apply_profile", json!({"Profile": "P"})),
             ("assign_app", json!({"app": "a.exe"})),
+            ("pause_auto", json!({})),
+            ("pause_auto", json!({"minutes": 481})),
+            ("pause_auto", json!({"minutes": -1})),
+            ("pause_auto", json!({"minutes": "30"})),
             ("get_status", json!({"verbose": true})),
         ] {
             assert!(call(name, args.clone()).is_err(), "{name} {args}");
@@ -715,6 +789,7 @@ mod tests {
                 reason: "hotkey".into(),
             }),
             held_by: Some("game.exe".into()),
+            paused_remaining_secs: Some(900),
         };
         let sent = snapshot(&cfg, Some(PROFILE_DESKTOP.into()), true, live);
         let wire = serde_json::to_string(&sent).unwrap();

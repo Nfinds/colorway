@@ -142,15 +142,15 @@ pub fn mul_vec(a: &Mat3, v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-pub fn inverse(m: &Mat3) -> Mat3 {
+pub fn try_inverse(m: &Mat3) -> Option<Mat3> {
     let (a, b, c) = (m[0][0], m[0][1], m[0][2]);
     let (d, e, f) = (m[1][0], m[1][1], m[1][2]);
     let (g, h, i) = (m[2][0], m[2][1], m[2][2]);
     let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-    if det.abs() < 1e-15 {
-        return IDENTITY;
+    if !det.is_finite() || det.abs() < 1e-9 {
+        return None;
     }
-    [
+    let inv = [
         [
             (e * i - f * h) / det,
             (c * h - b * i) / det,
@@ -166,32 +166,52 @@ pub fn inverse(m: &Mat3) -> Mat3 {
             (b * g - a * h) / det,
             (a * e - b * d) / det,
         ],
-    ]
+    ];
+    inv.iter().flatten().all(|v| v.is_finite()).then_some(inv)
 }
 
-fn xyz(x: f64, y: f64) -> [f64; 3] {
-    [x / y, 1.0, (1.0 - x - y) / y]
-}
-
-/// Lindbloom RGB -> CIE XYZ matrix for the given primaries and white point.
-pub fn rgb_to_xyz(p: Primaries) -> Mat3 {
-    let r = xyz(p.rx, p.ry);
-    let g = xyz(p.gx, p.gy);
-    let b = xyz(p.bx, p.by);
-    let w = xyz(p.wx, p.wy);
+pub(crate) fn try_rgb_to_xyz(p: Primaries) -> Option<Mat3> {
+    let r = xyz(p.rx, p.ry)?;
+    let g = xyz(p.gx, p.gy)?;
+    let b = xyz(p.bx, p.by)?;
+    let w = xyz(p.wx, p.wy)?;
     let mut m = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
-    let s = mul_vec(&inverse(&m), w);
+    let inv = try_inverse(&m)?;
+    let s = mul_vec(&inv, w);
+    if !s.iter().all(|&c| c.is_finite() && c > 0.0) {
+        return None;
+    }
     for row in &mut m {
         for j in 0..3 {
             row[j] *= s[j];
         }
     }
-    m
+    m.iter().flatten().all(|v| v.is_finite()).then_some(m)
+}
+
+fn xyz(x: f64, y: f64) -> Option<[f64; 3]> {
+    if !x.is_finite() || !y.is_finite() || y <= 1e-6 {
+        return None;
+    }
+    let v = [x / y, 1.0, (1.0 - x - y) / y];
+    v.iter().all(|c| c.is_finite()).then_some(v)
 }
 
 /// Linear RGB in space `from` -> linear RGB in space `to`.
+#[cfg(test)]
 pub fn rgb_to_rgb(from: Primaries, to: Primaries) -> Mat3 {
-    mul(&inverse(&rgb_to_xyz(to)), &rgb_to_xyz(from))
+    let (Some(src), Some(dst)) = (try_rgb_to_xyz(from), try_rgb_to_xyz(to)) else {
+        return IDENTITY;
+    };
+    let Some(dst_inv) = try_inverse(&dst) else {
+        return IDENTITY;
+    };
+    let m = mul(&dst_inv, &src);
+    if m.iter().flatten().all(|v| v.is_finite()) {
+        m
+    } else {
+        IDENTITY
+    }
 }
 
 fn lerp(a: &Mat3, b: &Mat3, t: f64) -> Mat3 {
@@ -256,25 +276,65 @@ pub fn white_balance(warmth: f64, tint: f64) -> Mat3 {
 /// for manual correction. Implausible primaries, where D65 needs less than half
 /// of a channel or a negative amount, fall back to no conversion.
 pub fn gamut_to_native(native: Primaries) -> Mat3 {
-    let mut m = rgb_to_rgb(Primaries::SRGB, native);
-    if m.iter().any(|row| row.iter().sum::<f64>() < 0.5) {
+    let (Some(src), Some(dst)) = (try_rgb_to_xyz(Primaries::SRGB), try_rgb_to_xyz(native)) else {
+        return IDENTITY;
+    };
+    let Some(dst_inv) = try_inverse(&dst) else {
+        return IDENTITY;
+    };
+    let mut m = mul(&dst_inv, &src);
+    if !m.iter().flatten().all(|v| v.is_finite() && v.abs() <= 4.0) {
         return IDENTITY;
     }
     for row in &mut m {
         let sum: f64 = row.iter().sum();
+        if !sum.is_finite() || sum < 0.5 {
+            return IDENTITY;
+        }
         row.iter_mut().for_each(|c| *c /= sum);
     }
-    m
+    if m.iter().flatten().all(|v| v.is_finite()) {
+        m
+    } else {
+        IDENTITY
+    }
+}
+
+fn finite_clamp(v: f64, default: f64, lo: f64, hi: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+impl ColorAdjust {
+    /// Replaces non-finite values with defaults and clamps every parameter into a safe range
+    /// before building an NVAPI CSC matrix or LUT.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            gamut: finite_clamp(self.gamut, 0.0, 0.0, 1.0),
+            saturation: finite_clamp(self.saturation, 1.0, 0.0, 2.0),
+            hue: finite_clamp(self.hue, 0.0, -180.0, 180.0),
+            warmth: finite_clamp(self.warmth, 0.0, -1.0, 1.0),
+            tint: finite_clamp(self.tint, 0.0, -1.0, 1.0),
+            gamma: finite_clamp(self.gamma, 2.2, 0.5, 4.0),
+            contrast: finite_clamp(self.contrast, 1.0, 0.1, 3.0),
+            black_lift: finite_clamp(self.black_lift, 0.0, 0.0, 0.2),
+            shadows: finite_clamp(self.shadows, 0.0, -1.0, 1.0),
+        }
+    }
 }
 
 /// Complete linear color conversion matrix: sRGB content -> native monitor RGB.
 pub fn build_matrix(a: &ColorAdjust, native: Primaries) -> Mat3 {
+    let a = a.sanitized();
     let native = if native.is_valid() {
         native
     } else {
         Primaries::SRGB
     };
-    let gamut = lerp(&gamut_to_native(native), &IDENTITY, a.gamut.clamp(0.0, 1.0));
+    let gamut = lerp(&gamut_to_native(native), &IDENTITY, a.gamut);
     let m = mul(&hue_rotate(a.hue), &saturation(a.saturation));
     let m = mul(&gamut, &m);
     mul(&white_balance(a.warmth, a.tint), &m)
@@ -297,25 +357,27 @@ pub fn linear_to_srgb(v: f64) -> f64 {
 }
 
 pub fn regamma(a: &ColorAdjust, lin: f64) -> f64 {
-    let lin = lin.clamp(0.0, 1.0);
+    let a = a.sanitized();
+    let lin = finite_clamp(lin, 0.0, 0.0, 1.0);
     let mut v = linear_to_srgb(lin).powf(a.gamma / 2.2);
     v = 0.5 + (v - 0.5) * a.contrast;
     if a.shadows.abs() > 1e-6 {
         v += a.shadows * 0.15 * v * (1.0 - v).powi(3) * 4.0;
     }
     v = a.black_lift + (1.0 - a.black_lift) * v;
-    v.clamp(0.0, 1.0)
+    finite_clamp(v, 0.0, 0.0, 1.0)
 }
 
 pub const LUT_SIZE: usize = 1024;
 
 /// Builds interleaved [degamma(1024x3), regamma(1024x3)] f32 buffer for NVAPI CSC V2.
 pub fn build_lut_buffer(a: &ColorAdjust) -> Vec<f32> {
+    let a = a.sanitized();
     let mut buf = vec![0.0f32; 2 * LUT_SIZE * 3];
     for i in 0..LUT_SIZE {
         let x = i as f64 / (LUT_SIZE - 1) as f64;
         let d = srgb_to_linear(x) as f32;
-        let r = regamma(a, x) as f32;
+        let r = regamma(&a, x) as f32;
         for ch in 0..3 {
             buf[i * 3 + ch] = d;
             buf[(LUT_SIZE + i) * 3 + ch] = r;
@@ -337,6 +399,16 @@ pub fn format_matrix(m: &Mat3) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degenerate_and_collinear_primaries_fall_back_to_identity() {
+        let collinear = Primaries::new(0.2, 0.2, 0.4, 0.4, 0.6, 0.6);
+        let nan_p = Primaries::new(f64::NAN, 0.3, 0.2, 0.7, 0.1, 0.05);
+        let near = Primaries::new(0.011, 0.011, 0.012, 0.012 + 1e-12, 0.98, 0.98);
+        for p in [collinear, nan_p, near] {
+            assert_eq!(gamut_to_native(p), IDENTITY);
+        }
+    }
 
     #[test]
     fn gamut_endpoints_and_white_preservation() {
@@ -420,6 +492,30 @@ mod tests {
             let x = i as f64 / 100.0;
             let back = regamma(&neutral, srgb_to_linear(x));
             assert!((back - x).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn sanitize_blocks_nan_inf_and_extreme_values() {
+        let bad = ColorAdjust {
+            gamut: f64::NAN,
+            saturation: f64::INFINITY,
+            hue: f64::NEG_INFINITY,
+            warmth: f64::NAN,
+            tint: 99.0,
+            gamma: -1.0,
+            contrast: f64::NAN,
+            black_lift: 10.0,
+            shadows: f64::INFINITY,
+        };
+        let m = build_matrix(&bad, Primaries::SRGB);
+        for row in m {
+            for c in row {
+                assert!(c.is_finite(), "matrix entry not finite: {c}");
+            }
+        }
+        for v in build_lut_buffer(&bad) {
+            assert!(v.is_finite(), "LUT entry not finite: {v}");
         }
     }
 }

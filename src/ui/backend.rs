@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::color_math::Primaries;
 use crate::config::{log_msg, AppConfig, ColorPreset, ProfileDef};
-use crate::display::{nvidia_driver_version, Display};
+use crate::display::{nvidia_driver_version, Display, DisplayProbe, GpuInfo};
 use crate::engine::{Engine, GpuColor, Report};
 use crate::ipc;
 use crate::jellyfin::{self, JellyfinWatch};
@@ -29,17 +29,27 @@ pub struct MonitorSnap {
     pub mode: &'static str,
     pub bits: u32,
     pub hdr_on: bool,
+    pub hdr_supported: bool,
+    pub hdr_user_enabled: bool,
     pub acm_on: bool,
+    pub wcg_supported: bool,
+    pub mhc2_supported: Option<bool>,
+    pub policy_limited: bool,
     pub gpu: GpuColor,
     pub app_profile: String,
     pub brightness: Option<(u32, u32)>,
+    pub brightness_bounds: (i32, i32),
     pub contrast: Option<(u32, u32)>,
     /// The monitor has six-axis saturation over DDC.
     pub six_axis: bool,
+    /// Opt-in flag for DDC/CI input switching (`0x60`).
+    pub allow_input_switch: bool,
     /// The colour space of the panel, for the matrix of the preview.
     pub primaries: Primaries,
     /// The mode of the monitor's own menu, if it has a detection signature.
     pub detected_mode: Option<String>,
+    /// Anonymized EDID 1.4 + CTA-861.3 HDR metadata (no serial numbers).
+    pub edid: crate::edid::EdidInfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,14 +74,28 @@ pub trait Backend: Send + Sync {
     fn change_config(&self, change: Change) -> Result<(), String>;
 
     fn read_displays(&self) -> Vec<MonitorSnap>;
+    /// Strictly read-only capability scan across GPUs and connected displays.
+    fn probe_displays(&self) -> (Vec<GpuInfo>, Vec<DisplayProbe>);
     /// How the displays differ from the active profile.
     fn differences(&self) -> Vec<String>;
     fn apply(&self, profile: &ProfileDef, force: bool, reason: &str) -> Report;
     /// Shows a preset on one display, as the Color Lab does while editing.
     fn preview(&self, id: &str, preset: &ColorPreset) -> LabStatus;
     fn set_brightness(&self, id: &str, percent: i32);
+    /// Opt-in DDC/CI input source switch (`0x60`). Fails cleanly unless enabled per monitor.
+    fn set_input_source(&self, id: &str, code: u8) -> Result<(), String>;
+    /// Disables GPU color on all SDR displays and clears active profile without touching config.json.
+    fn safe_reset(&self) -> Report;
     /// Reads all DDC codes. `None` if the display is not connected (any more).
     fn scan(&self, id: &str) -> Option<Scan>;
+    fn scan_cancelable(
+        &self,
+        id: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<Scan> {
+        let _ = cancel;
+        self.scan(id)
+    }
     /// Appends a learn scan to the scan notes: the text and whether it was written.
     fn write_scan_notes(
         &self,
@@ -193,6 +217,21 @@ impl Backend for RealBackend {
             .iter()
             .map(|d| {
                 let color = d.read_color();
+                let (mode_ok, mode, bits, hdr_on, acm_on) = match color {
+                    crate::display::DisplayColorMode::Unreadable => {
+                        (false, "Unknown", 0, false, false)
+                    }
+                    crate::display::DisplayColorMode::Sdr { wcg_on, bits, .. } => (
+                        true,
+                        if wcg_on { "ACM/WCG" } else { "SDR" },
+                        bits,
+                        false,
+                        wcg_on,
+                    ),
+                    crate::display::DisplayColorMode::Hdr { wcg_on, bits, .. } => {
+                        (true, "HDR", bits, true, wcg_on)
+                    }
+                };
                 let (brightness, contrast) = match d.open_ddc() {
                     Some(session) => (session.read_vcp(0x10), session.read_vcp(0x12)),
                     None => (None, None),
@@ -203,21 +242,33 @@ impl Backend for RealBackend {
                     name: d.label().to_string(),
                     gdi_name: d.gdi_name.clone(),
                     target_id: d.target_id,
-                    mode_ok: color.ok,
-                    mode: color.mode,
-                    bits: color.bits,
-                    hdr_on: color.hdr_on,
-                    acm_on: color.wcg_on,
-                    gpu: Engine::describe_gpu_color(d, &cfg),
+                    mode_ok,
+                    mode,
+                    bits,
+                    hdr_on,
+                    hdr_supported: color.hdr_supported(),
+                    hdr_user_enabled: color.hdr_user_enabled(),
+                    acm_on,
+                    wcg_supported: color.wcg_supported(),
+                    mhc2_supported: d.mhc2_supported(),
+                    policy_limited: color.policy_limited(),
+                    gpu: self.engine.describe_gpu_color(d, &cfg),
                     app_profile: d.read_app_profile().unwrap_or_else(|| "-".into()),
                     brightness,
+                    brightness_bounds: Engine::brightness_bounds(d),
                     contrast,
                     six_axis: d.def.as_ref().is_some_and(|def| def.six_axis),
+                    allow_input_switch: d.def.as_ref().is_some_and(|def| def.allow_input_switch),
                     primaries: d.effective_primaries(),
                     detected_mode: d.detect_osd_mode(),
+                    edid: crate::display::read_edid_info(&d.device_path),
                 }
             })
             .collect()
+    }
+
+    fn probe_displays(&self) -> (Vec<GpuInfo>, Vec<DisplayProbe>) {
+        self.engine.probe_displays()
     }
 
     fn differences(&self) -> Vec<String> {
@@ -232,10 +283,10 @@ impl Backend for RealBackend {
     }
 
     fn preview(&self, id: &str, preset: &ColorPreset) -> LabStatus {
-        let Some(d) = self.display(id) else {
+        let Some(d) = self.connected(id) else {
             return LabStatus::note("The display was disconnected.");
         };
-        if d.read_color().hdr_on {
+        if d.read_color().is_hdr_or_unknown() {
             return LabStatus::note(model::hdr_message(d.label()));
         }
         let creator = d
@@ -251,18 +302,69 @@ impl Backend for RealBackend {
     }
 
     fn set_brightness(&self, id: &str, percent: i32) {
-        let Some(d) = self.display(id) else { return };
-        let Some(session) = d.open_ddc() else { return };
+        let Some(d) = self.connected(id) else { return };
+        if d.read_color().is_hdr_or_unknown() {
+            return;
+        }
+        let mkey = d
+            .def
+            .as_ref()
+            .map(|def| def.key.as_str())
+            .unwrap_or(&d.gdi_name);
+        if !self.engine.ddc_backoff_allow(mkey) {
+            return;
+        }
+        let Some(session) = d.open_ddc() else {
+            self.engine.ddc_record_failure(mkey);
+            return;
+        };
+        let (lo, hi) = Engine::brightness_bounds(&d);
+        let clamped = percent.clamp(lo, hi);
         if let Some((_, max)) = session.read_vcp(0x10) {
             if max > 0 {
-                let want = (f64::from(max) * f64::from(percent.clamp(0, 100)) / 100.0).round();
-                let _ = session.write_vcp(0x10, want as u32);
+                let want = (f64::from(max) * f64::from(clamped) / 100.0).round();
+                if session.write_vcp(0x10, want as u32).is_ok() {
+                    self.engine.ddc_record_success(mkey);
+                    if let Some(def) = d.def.as_ref() {
+                        self.engine.remember_sdr_brightness(&def.key, clamped);
+                    }
+                    return;
+                }
             }
         }
+        self.engine.ddc_record_failure(mkey);
+    }
+
+    fn set_input_source(&self, id: &str, code: u8) -> Result<(), String> {
+        let d = self
+            .display(id)
+            .ok_or_else(|| "Display not found.".to_string())?;
+        let allowed = d.def.as_ref().is_some_and(|def| def.allow_input_switch);
+        let sess = d
+            .open_ddc()
+            .ok_or_else(|| "DDC/CI unavailable.".to_string())?;
+        sess.set_input_source(code, allowed)
+    }
+
+    fn safe_reset(&self) -> Report {
+        let rep = self.engine.safe_reset();
+        let _ = ipc::send_command("reload");
+        rep
     }
 
     fn scan(&self, id: &str) -> Option<Scan> {
-        let scan = self.connected(id)?.scan_all_vcp();
+        self.scan_cancelable(id, None)
+    }
+
+    fn scan_cancelable(
+        &self,
+        id: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<Scan> {
+        let scan = self.connected(id)?.scan_all_vcp_cancelable(cancel);
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
         // A display that was unplugged during the scan answers with a part or nothing.
         self.connected(id)?;
         Some(scan)
@@ -334,7 +436,16 @@ impl Backend for RealBackend {
     }
 
     fn read_log(&self) -> Option<String> {
-        std::fs::read_to_string(self.engine.paths.log()).ok()
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_TAIL: u64 = 128 * 1024;
+        let mut f = std::fs::File::open(self.engine.paths.log()).ok()?;
+        let len = f.metadata().ok()?.len();
+        if len > MAX_TAIL {
+            f.seek(SeekFrom::Start(len - MAX_TAIL)).ok()?;
+        }
+        let mut buf = Vec::with_capacity(len.min(MAX_TAIL) as usize);
+        f.take(MAX_TAIL).read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
     fn driver_version(&self) -> Option<String> {

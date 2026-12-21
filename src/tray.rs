@@ -1,19 +1,24 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    BOOL, ERROR_FILE_NOT_FOUND, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
+    POWERBROADCAST_SETTING,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -25,16 +30,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetTimer,
-    TrackPopupMenu, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, HICON,
-    LR_DEFAULTCOLOR, MF_BYCOMMAND, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, SM_CXSMICON, SW_SHOWNORMAL,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CHILDID_SELF, DEVICE_NOTIFY_WINDOW_HANDLE,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZESTART, GW_OWNER, HICON, HMENU, LR_DEFAULTCOLOR, MF_BYCOMMAND, MF_CHECKED,
+    MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW,
+    PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE, SM_CXSMICON, SW_RESTORE, SW_SHOWNORMAL,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 use crate::actions::{self, Action, Followup, LastApp, LastSwitch, Live};
@@ -45,6 +52,7 @@ use crate::display::nvidia_driver_version;
 use crate::engine::Engine;
 use crate::ipc;
 use crate::jellyfin::JellyfinWatch;
+use crate::winutil::wide_z;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_IPC_NOTIFY: u32 = WM_APP + 2;
@@ -68,7 +76,7 @@ const TIMER_STANDBY_RESUME: usize = 5;
 const TIMER_AUTO_TICK: usize = 6;
 const TIMER_OPEN_START_UI: usize = 7;
 
-const HOTKEY_AUTO_TOGGLE_ID: i32 = 100;
+const HOTKEY_AUTO_TOGGLE_ID: i32 = 0x4000;
 const AUTO_TOGGLE_HOTKEY: &str = "Ctrl+Alt+F12";
 
 // Menu command IDs
@@ -83,6 +91,7 @@ const CMD_AUTOSTART: u32 = 1010;
 const CMD_EXIT: u32 = 1011;
 const CMD_UNASSIGN: u32 = 1012;
 const CMD_HOLD: u32 = 1013;
+const CMD_RESUME_AUTO: u32 = 1014;
 const CMD_PROFILE_BASE: u32 = 2000;
 const CMD_ASSIGN_BASE: u32 = 3000;
 
@@ -101,6 +110,202 @@ impl Drop for OwnedIcon {
     }
 }
 
+struct OwnedMenu(HMENU);
+impl Drop for OwnedMenu {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DestroyMenu(self.0);
+            }
+        }
+    }
+}
+
+enum WorkerJob {
+    Apply {
+        profile: ProfileDef,
+        force_lut: bool,
+        reason: String,
+        quiet_if_no_change: bool,
+        allow_in_lab: bool,
+    },
+    ColorWatch,
+    PeriodicCheck,
+    RefreshStatus,
+    Shutdown,
+}
+
+#[derive(Default)]
+struct WorkerState {
+    pending_apply: Option<WorkerJob>,
+    consecutive_applies: u32,
+    color_watch: bool,
+    periodic: bool,
+    refresh_status: bool,
+    shutdown: bool,
+}
+
+#[derive(Clone)]
+struct WorkerTx(Arc<(Mutex<WorkerState>, Condvar)>);
+
+impl WorkerTx {
+    fn send(&self, job: WorkerJob) -> Result<(), ()> {
+        let (lock, cv) = &*self.0;
+        let mut st = lock.lock().map_err(|_| ())?;
+        if st.shutdown {
+            return Err(());
+        }
+        match job {
+            apply @ WorkerJob::Apply { .. } => st.pending_apply = Some(apply),
+            WorkerJob::ColorWatch => st.color_watch = true,
+            WorkerJob::PeriodicCheck => st.periodic = true,
+            WorkerJob::RefreshStatus => st.refresh_status = true,
+            WorkerJob::Shutdown => {
+                st.shutdown = true;
+                st.pending_apply = None;
+                st.color_watch = false;
+                st.periodic = false;
+                st.refresh_status = false;
+            }
+        }
+        cv.notify_one();
+        Ok(())
+    }
+}
+
+fn next_worker_job(shared: &(Mutex<WorkerState>, Condvar)) -> Option<WorkerJob> {
+    let (lock, cv) = shared;
+    let mut st = lock.lock().ok()?;
+    loop {
+        if st.shutdown {
+            return None;
+        }
+        if st.pending_apply.is_some()
+            && !(st.consecutive_applies >= 3
+                && (st.periodic || st.color_watch || st.refresh_status))
+        {
+            st.consecutive_applies = st.consecutive_applies.saturating_add(1);
+            return st.pending_apply.take();
+        }
+        st.consecutive_applies = 0;
+        if st.periodic {
+            st.periodic = false;
+            return Some(WorkerJob::PeriodicCheck);
+        }
+        if st.color_watch {
+            st.color_watch = false;
+            return Some(WorkerJob::ColorWatch);
+        }
+        if st.refresh_status {
+            st.refresh_status = false;
+            return Some(WorkerJob::RefreshStatus);
+        }
+        st = cv.wait(st).ok()?;
+    }
+}
+
+fn refresh_caches(
+    engine: &Engine,
+    status_cache: &Arc<RwLock<String>>,
+    displays_cache: &Arc<RwLock<String>>,
+) {
+    // Compute slow DDC/NVAPI reads completely OUTSIDE the RwLock write guard so IPC never stalls.
+    let fresh_status = engine.status_text();
+    let fresh_displays =
+        serde_json::to_string(&engine.displays_json()).unwrap_or_else(|e| format!("error: {e}"));
+    if let Ok(mut w) = status_cache.write() {
+        *w = fresh_status;
+    }
+    if let Ok(mut w) = displays_cache.write() {
+        *w = fresh_displays;
+    }
+}
+
+fn spawn_apply_worker(
+    engine: Arc<Engine>,
+    last_notified: Arc<Mutex<String>>,
+    balloons: Arc<Mutex<VecDeque<String>>>,
+    live: Arc<Mutex<Live>>,
+    status_cache: Arc<RwLock<String>>,
+    displays_cache: Arc<RwLock<String>>,
+    hwnd_raw: isize,
+) -> (WorkerTx, Option<thread::JoinHandle<()>>) {
+    let shared = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
+    let tx = WorkerTx(Arc::clone(&shared));
+    let handle = thread::Builder::new()
+        .name("apply-worker".into())
+        .spawn(move || {
+            while let Some(job) = next_worker_job(&shared) {
+                match job {
+                    WorkerJob::Apply {
+                        profile,
+                        force_lut,
+                        reason,
+                        quiet_if_no_change,
+                        allow_in_lab,
+                    } => {
+                        if engine.lab_active.load(Ordering::Relaxed) && !allow_in_lab {
+                            log_msg(&format!(
+                                "Skipped profile \"{}\" ({reason}): Color Lab is open",
+                                profile.name
+                            ));
+                        } else {
+                            let ch = engine.apply(&profile, force_lut, &reason).lines;
+                            refresh_caches(&engine, &status_cache, &displays_cache);
+                            if let Ok(mut ln) = last_notified.lock() {
+                                ln.clear();
+                            }
+                            if !(quiet_if_no_change && ch.is_empty()) {
+                                let body = if ch.is_empty() {
+                                    "Everything already matched.".to_string()
+                                } else {
+                                    ch.join("\n")
+                                };
+                                post_balloon(
+                                    hwnd_raw,
+                                    &balloons,
+                                    format!("{}\n{body}", profile.name),
+                                );
+                            } else {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(hwnd_raw as *mut _),
+                                        WM_IPC_NOTIFY,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    WorkerJob::ColorWatch => {
+                        if !engine.lab_active.load(Ordering::Relaxed) {
+                            let _ = engine.color_watch();
+                        }
+                    }
+                    WorkerJob::PeriodicCheck => {
+                        if !engine.lab_active.load(Ordering::Relaxed) {
+                            run_periodic_check_inner(
+                                &engine,
+                                &last_notified,
+                                &balloons,
+                                &live,
+                                hwnd_raw,
+                            );
+                            refresh_caches(&engine, &status_cache, &displays_cache);
+                        }
+                    }
+                    WorkerJob::RefreshStatus => {
+                        refresh_caches(&engine, &status_cache, &displays_cache);
+                    }
+                    WorkerJob::Shutdown => break,
+                }
+            }
+        })
+        .ok();
+    (tx, handle)
+}
+
 struct TrayState {
     hwnd: HWND,
     engine: Arc<Engine>,
@@ -109,10 +314,10 @@ struct TrayState {
     icon: OwnedIcon,
     registered_hotkeys: Vec<i32>,
     last_targets: String,
-    last_notified: Arc<Mutex<String>>,
-    busy: Arc<Mutex<()>>,
-    pending_balloon: Arc<Mutex<Option<String>>>,
-    pending_apply_name: Arc<Mutex<Option<String>>>,
+    worker_tx: WorkerTx,
+    worker_handle: Option<thread::JoinHandle<()>>,
+    pending_balloons: Arc<Mutex<VecDeque<String>>>,
+    pending_applies: Arc<Mutex<VecDeque<String>>>,
     /// Left to do for actions that came over the pipe.
     pending_followups: Arc<Mutex<Vec<Followup>>>,
     stop: Arc<AtomicBool>,
@@ -120,6 +325,7 @@ struct TrayState {
     live: Arc<Mutex<Live>>,
     fg_hook: HWINEVENTHOOK,
     name_hook: HWINEVENTHOOK,
+    power_notify: Option<HPOWERNOTIFY>,
     /// Minimize and close hooks, by process of a window that keeps a profile.
     hold_hooks: BTreeMap<u32, [HWINEVENTHOOK; 2]>,
     exit_watched: BTreeSet<u32>,
@@ -181,22 +387,43 @@ pub fn run(engine: Arc<Engine>, start_ui_tab: Option<&'static str>) {
         )
     }) else {
         log_msg("Error: CreateWindowExW failed");
+        jellyfin.shutdown();
         return;
     };
 
     let icon = create_monitor_icon();
-    add_tray_icon(hwnd, icon.0, &tray_tooltip(&engine, None));
+    add_tray_icon(hwnd, icon.0, &tray_tooltip(&engine, None, 0));
 
     let stop = Arc::new(AtomicBool::new(false));
-    let pending_balloon: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let pending_apply_name: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let pending_balloons: Arc<Mutex<VecDeque<String>>> = Arc::default();
+    let pending_applies: Arc<Mutex<VecDeque<String>>> = Arc::default();
     let pending_followups: Arc<Mutex<Vec<Followup>>> = Arc::default();
     let last_notified: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-    let busy: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    let status_cache: Arc<RwLock<String>> = Arc::new(RwLock::new(String::new()));
+    let displays_cache: Arc<RwLock<String>> = Arc::new(RwLock::new(String::new()));
     let live = Arc::new(Mutex::new(Live {
         last_app: auto_switch.last_app.clone(),
         ..Default::default()
     }));
+    let (worker_tx, worker_handle) = spawn_apply_worker(
+        Arc::clone(&engine),
+        Arc::clone(&last_notified),
+        Arc::clone(&pending_balloons),
+        Arc::clone(&live),
+        Arc::clone(&status_cache),
+        Arc::clone(&displays_cache),
+        hwnd.0 as isize,
+    );
+    // Warm IPC status/display caches asynchronously right away without blocking startup or pipe.
+    let _ = worker_tx.send(WorkerJob::RefreshStatus);
+    let power_notify = unsafe {
+        RegisterPowerSettingNotification(
+            hwnd,
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+        .ok()
+    };
 
     HOOK_HWND.with(|h| {
         if let Ok(mut b) = h.try_borrow_mut() {
@@ -230,7 +457,7 @@ pub fn run(engine: Arc<Engine>, start_ui_tab: Option<&'static str>) {
     let check_ms = engine
         .config
         .read()
-        .map(|c| c.check_interval_seconds.max(30) * 1000)
+        .map(|c| c.check_interval_seconds.max(30).saturating_mul(1000))
         .unwrap_or(120_000);
 
     // IPC server (Named Pipe + legacy OpenLab event)
@@ -238,8 +465,11 @@ pub fn run(engine: Arc<Engine>, start_ui_tab: Option<&'static str>) {
         let hwnd_raw = hwnd.0 as isize;
         let engine_ipc = Arc::clone(&engine);
         let jf_ipc = Arc::clone(&jellyfin);
-        let apply_slot = Arc::clone(&pending_apply_name);
+        let apply_queue = Arc::clone(&pending_applies);
         let live_ipc = Arc::clone(&live);
+        let status_cache_ipc = Arc::clone(&status_cache);
+        let displays_cache_ipc = Arc::clone(&displays_cache);
+        let worker_tx_ipc = worker_tx.clone();
         let followups = Arc::clone(&pending_followups);
         let labs = Arc::new(ipc::LabSessions::default());
         ipc::start_server(Arc::clone(&stop), move |cmd, sender| {
@@ -254,8 +484,14 @@ pub fn run(engine: Arc<Engine>, start_ui_tab: Option<&'static str>) {
                 return "ok".into();
             }
             if cmd == "lab-start" {
-                if labs.start(sender, &engine_ipc.lab_active) {
-                    watch_color_lab(sender, &labs, &engine_ipc, hwnd_raw);
+                if sender == 0 {
+                    return "error: unidentified client".into();
+                }
+                if labs.start(sender, &engine_ipc.lab_active)
+                    && !watch_color_lab(sender, &labs, &engine_ipc, hwnd_raw)
+                {
+                    labs.rollback(sender, &engine_ipc.lab_active);
+                    return "error: cannot watch Color Lab process".into();
                 }
                 return "ok".into();
             }
@@ -273,7 +509,34 @@ pub fn run(engine: Arc<Engine>, start_ui_tab: Option<&'static str>) {
                 } else {
                     jf_ipc.neutral_line()
                 };
-                return format!("{jellyfin}\n{}", engine_ipc.status_text());
+                let pause_line = live_ipc
+                    .lock()
+                    .ok()
+                    .and_then(|l| l.paused_remaining_secs)
+                    .filter(|&s| s > 0)
+                    .map(|s| format!("\nAuto switch paused ({}m remaining)", s.div_ceil(60)))
+                    .unwrap_or_default();
+                let body = status_cache_ipc
+                    .read()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.clone())
+                    .unwrap_or_else(|| {
+                        let _ = worker_tx_ipc.send(WorkerJob::RefreshStatus);
+                        "Status cache warming up; retry shortly.".into()
+                    });
+                return format!("{jellyfin}{pause_line}\n{body}");
+            }
+            if cmd == "display-info" {
+                return displays_cache_ipc
+                    .read()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.clone())
+                    .unwrap_or_else(|| {
+                        let _ = worker_tx_ipc.send(WorkerJob::RefreshStatus);
+                        serde_json::json!({"displays": [], "status": "warming_up"}).to_string()
+                    });
             }
             if cmd == "jf-status" {
                 return jf_ipc.status().to_wire();
@@ -295,15 +558,28 @@ pub fn run(engine: Arc<Engine>, start_ui_tab: Option<&'static str>) {
                     .and_then(|c| c.find_profile(name).map(|p| p.name.clone()));
                 if let Some(profile) = known {
                     note_switch(&live_ipc, &profile, &SwitchReason::Window);
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_IPC_MANUAL, WPARAM(0), LPARAM(0));
+                    }
+                    return "ok".into();
                 }
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_IPC_MANUAL, WPARAM(0), LPARAM(0));
-                }
-                return "ok".into();
+                return format!("error: profile \"{name}\" not found");
             }
             if let Some(name) = cmd.strip_prefix("apply ") {
-                if let Ok(mut slot) = apply_slot.lock() {
-                    *slot = Some(name.trim().to_string());
+                let target = name.trim();
+                let valid = engine_ipc
+                    .config
+                    .read()
+                    .ok()
+                    .and_then(|c| c.find_profile(target).map(|p| p.name.clone()));
+                let Some(profile_name) = valid else {
+                    return format!("error: profile \"{target}\" not found");
+                };
+                if let Ok(mut queue) = apply_queue.lock() {
+                    if queue.len() >= 16 {
+                        return "error: busy".into();
+                    }
+                    queue.push_back(profile_name);
                 }
                 unsafe {
                     let _ = PostMessageW(hwnd, WM_IPC_APPLY, WPARAM(0), LPARAM(0));
@@ -322,15 +598,16 @@ pub fn run(engine: Arc<Engine>, start_ui_tab: Option<&'static str>) {
         icon,
         registered_hotkeys: Vec::new(),
         last_targets,
-        last_notified,
-        busy,
-        pending_balloon,
-        pending_apply_name,
+        worker_tx,
+        worker_handle,
+        pending_balloons,
+        pending_applies,
         pending_followups,
         stop,
         live,
         fg_hook,
         name_hook,
+        power_notify,
         hold_hooks: BTreeMap::new(),
         exit_watched: BTreeSet::new(),
         start_ui_tab,
@@ -369,10 +646,17 @@ pub fn run(engine: Arc<Engine>, start_ui_tab: Option<&'static str>) {
             if let Some(mut st) = slot.take() {
                 st.stop.store(true, Ordering::SeqCst);
                 ipc::wake_server_for_shutdown();
+                let _ = st.worker_tx.send(WorkerJob::Shutdown);
+                if let Some(h) = st.worker_handle.take() {
+                    let _ = h.join();
+                }
                 st.jellyfin.shutdown();
                 unregister_hotkeys(&mut st);
                 watch_held(&mut st, &[]);
                 unsafe {
+                    if let Some(notify) = st.power_notify.take() {
+                        let _ = UnregisterPowerSettingNotification(notify);
+                    }
                     if !st.fg_hook.is_invalid() {
                         let _ = UnhookWinEvent(st.fg_hook);
                     }
@@ -400,7 +684,11 @@ fn snapshot_reply(engine: &Engine, live: &Mutex<Live>) -> String {
 /// An `action` command: checked and saved here, the rest is queued for the window thread,
 /// which alone applies profiles. `None` for other commands.
 fn action_reply(engine: &Engine, queue: &Mutex<Vec<Followup>>, cmd: &str) -> Option<String> {
-    let done = Action::from_command(cmd)?.and_then(|a| actions::perform(engine, &a));
+    let action = Action::from_command(cmd)?;
+    if queue.lock().is_ok_and(|q| q.len() >= 64) {
+        return Some("error: busy".into());
+    }
+    let done = action.and_then(|a| actions::perform(engine, &a));
     Some(match done {
         Ok((reply, followup)) => match queue.lock() {
             Ok(mut queue) => {
@@ -431,6 +719,18 @@ fn follow_up(st: &mut TrayState, followup: Followup) {
             }
         }
         Followup::Auto(on) => set_auto(st, on),
+        Followup::Pause(minutes) => {
+            st.auto_switch
+                .pause_for_minutes(minutes, std::time::SystemTime::now());
+            sync_pause_live(st);
+            update_tray_tooltip(st);
+            let msg = if minutes == 0 {
+                "Auto switch pause cleared.".to_string()
+            } else {
+                format!("Auto switch paused for {minutes} minutes.")
+            };
+            show_balloon(st.hwnd, st.icon.0, &msg);
+        }
         Followup::Rules(app) => rules_changed(st, &app),
     }
 }
@@ -454,7 +754,12 @@ fn track_foreground(st: &mut TrayState) {
 }
 
 /// A Color Lab that crashes sends no `lab-end`; its process handle tells us instead.
-fn watch_color_lab(pid: u32, labs: &Arc<ipc::LabSessions>, engine: &Arc<Engine>, hwnd_raw: isize) {
+fn watch_color_lab(
+    pid: u32,
+    labs: &Arc<ipc::LabSessions>,
+    engine: &Arc<Engine>,
+    hwnd_raw: isize,
+) -> bool {
     let (labs, engine) = (Arc::clone(labs), Arc::clone(engine));
     let watched = ipc::on_process_exit(pid, move || {
         if labs.exited(pid, &engine.lab_active) {
@@ -468,6 +773,7 @@ fn watch_color_lab(pid: u32, labs: &Arc<ipc::LabSessions>, engine: &Arc<Engine>,
     if !watched {
         log_msg("Color Lab process cannot be watched");
     }
+    watched
 }
 
 /// Explorer broadcasts this when it has (re)built the taskbar; all tray icons are gone then.
@@ -686,8 +992,18 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
-            if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+            let code = wparam.0 as u32;
+            if code == PBT_APMRESUMEAUTOMATIC {
                 SetTimer(hwnd, TIMER_STANDBY_RESUME, 8000, None);
+            } else if code == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
+                let ps = &*(lparam.0 as *const POWERBROADCAST_SETTING);
+                // Microsoft Learn: GUID_CONSOLE_DISPLAY_STATE values are 0=Off, 1=On, 2=Dim.
+                if ps.PowerSetting == GUID_CONSOLE_DISPLAY_STATE
+                    && ps.DataLength >= std::mem::size_of::<u32>() as u32
+                    && std::ptr::read_unaligned(ps.Data.as_ptr() as *const u32) == 1
+                {
+                    SetTimer(hwnd, TIMER_STANDBY_RESUME, 2000, None);
+                }
             }
             LRESULT(1)
         }
@@ -756,8 +1072,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_IPC_APPLY => {
             with_state(|st| {
-                let name = st.pending_apply_name.lock().ok().and_then(|mut g| g.take());
-                if let Some(name) = name {
+                let names: Vec<String> = st
+                    .pending_applies
+                    .lock()
+                    .map(|mut q| q.drain(..).collect())
+                    .unwrap_or_default();
+                if let Some(name) = names.into_iter().last() {
                     st.engine.reload_state();
                     let prof = st
                         .engine
@@ -791,8 +1111,12 @@ unsafe extern "system" fn wnd_proc(
         WM_IPC_NOTIFY => {
             with_state(|st| {
                 update_tray_tooltip(st);
-                let msg = st.pending_balloon.lock().ok().and_then(|mut g| g.take());
-                if let Some(text) = msg {
+                let msgs: Vec<String> = st
+                    .pending_balloons
+                    .lock()
+                    .map(|mut q| q.drain(..).collect())
+                    .unwrap_or_default();
+                for text in msgs {
                     show_balloon(st.hwnd, st.icon.0, &text);
                 }
             });
@@ -833,11 +1157,26 @@ unsafe extern "system" fn wnd_proc(
                 }
                 TIMER_AUTO_TICK => {
                     with_state(|st| {
+                        let had_pause = st.auto_switch.has_pause();
+                        let paused_now = st
+                            .auto_switch
+                            .pause_remaining_secs(std::time::SystemTime::now());
+                        if had_pause {
+                            sync_pause_live(st);
+                        }
                         if st.auto_switch.enabled
-                            && (st.auto_switch.has_pending_candidate()
+                            && (had_pause
+                                || st.auto_switch.has_pending_candidate()
                                 || st.jellyfin.current().is_some())
                         {
                             run_auto_eval(st);
+                            if had_pause && paused_now == 0 {
+                                sync_pause_live(st);
+                                update_tray_tooltip(st);
+                            }
+                        } else if had_pause && paused_now == 0 {
+                            sync_pause_live(st);
+                            update_tray_tooltip(st);
                         }
                     });
                 }
@@ -848,7 +1187,8 @@ unsafe extern "system" fn wnd_proc(
         m if is_taskbar_created(m) => {
             with_state(|st| {
                 let held = held_by(st);
-                let tip = tray_tooltip(&st.engine, held.as_deref());
+                let paused_mins = paused_minutes(st);
+                let tip = tray_tooltip(&st.engine, held.as_deref(), paused_mins);
                 add_tray_icon(st.hwnd, st.icon.0, &tip);
             });
             LRESULT(0)
@@ -867,6 +1207,7 @@ unsafe extern "system" fn wnd_proc(
 struct MenuSnapshot {
     active_name: Option<String>,
     auto_enabled: bool,
+    paused_mins: u64,
     profiles: Vec<ProfileDef>,
     assign: AssignEntry,
 }
@@ -934,6 +1275,7 @@ fn show_context_menu_safe(hwnd: HWND) {
         MenuSnapshot {
             active_name,
             auto_enabled: st.auto_switch.enabled,
+            paused_mins: paused_minutes(st),
             profiles,
             assign,
         }
@@ -943,9 +1285,13 @@ fn show_context_menu_safe(hwnd: HWND) {
 
     // Step 2: Run modal Win32 TrackPopupMenu with ZERO RefCell borrows held!
     let cmd = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
+        let Ok(raw_menu) = CreatePopupMenu() else {
+            return;
+        };
+        let owned_menu = OwnedMenu(raw_menu);
+        let menu = owned_menu.0;
         let append = |m, flags, id: usize, text: &str| {
-            let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            let w = wide_z(text);
             let _ = AppendMenuW(m, flags, id, PCWSTR(w.as_ptr()));
         };
 
@@ -993,6 +1339,14 @@ fn show_context_menu_safe(hwnd: HWND) {
             CMD_TOGGLE_AUTO as usize,
             &format!("Auto switch\t{AUTO_TOGGLE_HOTKEY}"),
         );
+        if snap.paused_mins > 0 {
+            append(
+                menu,
+                MF_STRING,
+                CMD_RESUME_AUTO as usize,
+                &format!("Resume auto switch ({}m left)", snap.paused_mins),
+            );
+        }
         match &snap.assign {
             AssignEntry::NoApp => append(
                 menu,
@@ -1044,7 +1398,10 @@ fn show_context_menu_safe(hwnd: HWND) {
                     CMD_UNASSIGN as usize,
                     "Remove assignment",
                 );
-                append(menu, MF_POPUP, sub.0 as usize, label);
+                let w = wide_z(label);
+                if AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr())).is_err() {
+                    let _ = DestroyMenu(sub);
+                }
             }
         }
         append(menu, MF_STRING, CMD_FIX_NOW as usize, "Check and fix now");
@@ -1080,14 +1437,17 @@ fn show_context_menu_safe(hwnd: HWND) {
             CMD_RELOAD as usize,
             "Reload configuration",
         );
-        append(menu, MF_POPUP, files.0 as usize, "Settings and files");
+        let fw = wide_z("Settings and files");
+        if AppendMenuW(menu, MF_POPUP, files.0 as usize, PCWSTR(fw.as_ptr())).is_err() {
+            let _ = DestroyMenu(files);
+        }
         separator(menu);
         append(menu, MF_STRING, CMD_EXIT as usize, "Exit");
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let chosen = TrackPopupMenu(
+        let picked = TrackPopupMenu(
             menu,
             TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
             pt.x,
@@ -1097,8 +1457,8 @@ fn show_context_menu_safe(hwnd: HWND) {
             None,
         )
         .0 as u32;
-        let _ = DestroyMenu(menu);
-        chosen
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        picked
     };
 
     // Step 3: Handle chosen command cleanly
@@ -1116,6 +1476,13 @@ fn show_context_menu_safe(hwnd: HWND) {
         CMD_OPEN_DASHBOARD => spawn_self_ui(&st.engine, &["--ui", "overview"]),
         CMD_OPEN_LAB => spawn_self_ui(&st.engine, &["--ui", "lab"]),
         CMD_TOGGLE_AUTO => toggle_auto(st),
+        CMD_RESUME_AUTO => {
+            st.auto_switch
+                .pause_for_minutes(0, std::time::SystemTime::now());
+            sync_pause_live(st);
+            update_tray_tooltip(st);
+            show_balloon(st.hwnd, st.icon.0, "Auto switch pause cleared.");
+        }
         CMD_FIX_NOW => {
             if let Some(p) = st.engine.active_profile() {
                 run_apply_async(st, p, true, "manual", false);
@@ -1205,9 +1572,14 @@ fn reload(st: &mut TrayState) {
     let displays = st.engine.displays();
     if let Ok(cfg) = st.engine.config.read() {
         st.auto_switch.reload(&cfg, &displays, enabled);
+        let check_ms = cfg.check_interval_seconds.max(30).saturating_mul(1000);
+        unsafe {
+            SetTimer(st.hwnd, TIMER_PERIODIC, check_ms, None);
+        }
     }
     register_hotkeys(st);
     update_tray_tooltip(st);
+    let _ = st.worker_tx.send(WorkerJob::RefreshStatus);
     show_config_problem(st);
     // Restarts a delay that the reload dropped; the timer only runs with a candidate.
     run_auto_eval(st);
@@ -1241,6 +1613,8 @@ fn startup_check(st: &mut TrayState) {
             note_switch(&st.live, &p.name, &SwitchReason::DriverUpdate);
         }
         run_apply_async(st, p, false, &reason, true);
+    } else {
+        let _ = st.worker_tx.send(WorkerJob::RefreshStatus);
     }
 
     unsafe {
@@ -1265,6 +1639,8 @@ fn on_display_changed(st: &mut TrayState) {
     if let Some(p) = st.engine.active_profile() {
         note_switch(&st.live, &p.name, &SwitchReason::DisplayReconnected);
         run_apply_async(st, p, false, "display reconnected", true);
+    } else {
+        let _ = st.worker_tx.send(WorkerJob::RefreshStatus);
     }
 }
 
@@ -1295,77 +1671,72 @@ fn run_color_watch_async(st: &TrayState) {
     if st.engine.lab_active.load(Ordering::Relaxed) {
         return;
     }
-    let engine = Arc::clone(&st.engine);
-    let busy = Arc::clone(&st.busy);
-    thread::spawn(move || {
-        let Ok(_guard) = busy.try_lock() else { return };
-        let _ = engine.color_watch();
-    });
+    let _ = st.worker_tx.send(WorkerJob::ColorWatch);
 }
 
 fn run_periodic_check_async(st: &TrayState) {
     if st.engine.lab_active.load(Ordering::Relaxed) {
         return;
     }
-    let engine = Arc::clone(&st.engine);
-    let busy = Arc::clone(&st.busy);
-    let last_notified = Arc::clone(&st.last_notified);
-    let balloon = Arc::clone(&st.pending_balloon);
-    let live = Arc::clone(&st.live);
-    let hwnd_raw = st.hwnd.0 as isize;
+    let _ = st.worker_tx.send(WorkerJob::PeriodicCheck);
+}
 
-    thread::spawn(move || {
-        let Ok(_guard) = busy.try_lock() else { return };
-        let Some(profile) = engine.active_profile() else {
-            return;
+fn run_periodic_check_inner(
+    engine: &Arc<Engine>,
+    last_notified: &Arc<Mutex<String>>,
+    balloons: &Arc<Mutex<VecDeque<String>>>,
+    live: &Arc<Mutex<Live>>,
+    hwnd_raw: isize,
+) {
+    let Some(profile) = engine.active_profile() else {
+        return;
+    };
+
+    let drv = nvidia_driver_version();
+    let driver_changed =
+        engine
+            .state
+            .read()
+            .ok()
+            .and_then(|s| match (&s.last_driver_version, &drv) {
+                (Some(old), Some(new)) if old != new => Some((old.clone(), new.clone())),
+                _ => None,
+            });
+
+    if let Some((old, new)) = driver_changed {
+        let _ = engine.update_state(|s| s.last_driver_version = Some(new.clone()));
+        note_switch(live, &profile.name, &SwitchReason::DriverUpdate);
+        let ch = engine
+            .apply(&profile, true, &format!("driver update {old} → {new}"))
+            .lines;
+        let msg = if ch.is_empty() {
+            format!("NVIDIA driver {new} detected, profile re-applied.")
+        } else {
+            format!(
+                "NVIDIA driver {new} detected, profile re-applied:\n{}",
+                ch.join("\n")
+            )
         };
+        post_balloon(hwnd_raw, balloons, msg);
+        return;
+    }
 
-        let drv = nvidia_driver_version();
-        let driver_changed =
-            engine
-                .state
-                .read()
-                .ok()
-                .and_then(|s| match (&s.last_driver_version, &drv) {
-                    (Some(old), Some(new)) if old != new => Some((old.clone(), new.clone())),
-                    _ => None,
-                });
-
-        if let Some((old, new)) = driver_changed {
-            let _ = engine.update_state(|s| s.last_driver_version = Some(new.clone()));
-            note_switch(&live, &profile.name, &SwitchReason::DriverUpdate);
-            let ch = engine
-                .apply(&profile, true, &format!("driver update {old} → {new}"))
-                .lines;
-            let msg = if ch.is_empty() {
-                format!("NVIDIA driver {new} detected, profile re-applied.")
-            } else {
+    let diffs = engine.verify(&profile);
+    let key = diffs.join("|");
+    if let Ok(mut last) = last_notified.lock() {
+        if !diffs.is_empty() && *last != key {
+            log_msg(&format!("Differences from profile: {}", diffs.join("; ")));
+            post_balloon(
+                hwnd_raw,
+                balloons,
                 format!(
-                    "NVIDIA driver {new} detected, profile re-applied:\n{}",
-                    ch.join("\n")
-                )
-            };
-            post_balloon(hwnd_raw, &balloon, msg);
-            return;
+                    "Differences from profile (click to fix):\n{}",
+                    diffs.join("\n")
+                ),
+            );
         }
-
-        let diffs = engine.verify(&profile);
-        let key = diffs.join("|");
-        if let Ok(mut last) = last_notified.lock() {
-            if !diffs.is_empty() && *last != key {
-                log_msg(&format!("Differences from profile: {}", diffs.join("; ")));
-                post_balloon(
-                    hwnd_raw,
-                    &balloon,
-                    format!(
-                        "Differences from profile (click to fix):\n{}",
-                        diffs.join("\n")
-                    ),
-                );
-            }
-            *last = key;
-        }
-    });
+        *last = key;
+    }
 }
 
 fn run_apply_async(
@@ -1375,42 +1746,21 @@ fn run_apply_async(
     reason: &str,
     quiet_if_no_change: bool,
 ) {
-    let engine = Arc::clone(&st.engine);
-    let busy = Arc::clone(&st.busy);
-    let last_notified = Arc::clone(&st.last_notified);
-    let balloon = Arc::clone(&st.pending_balloon);
-    let hwnd_raw = st.hwnd.0 as isize;
-    let reason = reason.to_string();
-
-    thread::spawn(move || {
-        let _guard = busy.lock().unwrap_or_else(|e| e.into_inner());
-        let ch = engine.apply(&profile, force_lut, &reason).lines;
-        if let Ok(mut ln) = last_notified.lock() {
-            ln.clear();
-        }
-        if !(quiet_if_no_change && ch.is_empty()) {
-            let body = if ch.is_empty() {
-                "Everything already matched.".to_string()
-            } else {
-                ch.join("\n")
-            };
-            post_balloon(hwnd_raw, &balloon, format!("{}\n{body}", profile.name));
-        } else {
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(hwnd_raw as *mut _),
-                    WM_IPC_NOTIFY,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        }
+    let _ = st.worker_tx.send(WorkerJob::Apply {
+        profile,
+        force_lut,
+        reason: reason.to_string(),
+        quiet_if_no_change,
+        allow_in_lab: false,
     });
 }
 
-fn post_balloon(hwnd_raw: isize, slot: &Mutex<Option<String>>, msg: String) {
-    if let Ok(mut g) = slot.lock() {
-        *g = Some(msg);
+fn post_balloon(hwnd_raw: isize, queue: &Mutex<VecDeque<String>>, msg: String) {
+    if let Ok(mut q) = queue.lock() {
+        if q.len() >= 8 {
+            q.pop_front();
+        }
+        q.push_back(msg);
     }
     unsafe {
         let _ = PostMessageW(
@@ -1570,12 +1920,77 @@ fn parse_vk(key: &str) -> Option<u32> {
     }
 }
 
+struct WindowSearch {
+    pid: u32,
+    found: Option<HWND>,
+}
+
+unsafe extern "system" fn find_child_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = &mut *(lparam.0 as *mut WindowSearch);
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
+        return BOOL(1);
+    }
+    let mut win_pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+    if win_pid == search.pid {
+        let mut title = [0u16; 32];
+        let len = GetWindowTextW(hwnd, &mut title) as usize;
+        if String::from_utf16_lossy(&title[..len]) == "Colorway" {
+            search.found = Some(hwnd);
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+fn focus_window_of_pid(pid: u32) -> bool {
+    let mut search = WindowSearch { pid, found: None };
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_child_window_proc),
+            LPARAM(&mut search as *mut WindowSearch as isize),
+        );
+        let Some(hwnd) = search.found else {
+            return false;
+        };
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        true
+    }
+}
+
 fn spawn_self_ui(engine: &Engine, args: &[&str]) {
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cmd = Command::new(exe);
-        cmd.args(args);
-        cmd.arg("--config-dir").arg(&engine.paths.dir);
-        let _ = cmd.spawn();
+    static UI_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+    let slot = UI_CHILD.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        if let Some(child) = guard.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {
+                    // Intentionally focuses the single open Colorway window (even if another tab
+                    // was requested) so unsaved Color Lab edits are never silently discarded.
+                    if !focus_window_of_pid(child.id()) {
+                        log_msg("UI process is already running without a visible Colorway window");
+                    }
+                    return;
+                }
+                _ => {
+                    *guard = None;
+                }
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = Command::new(exe);
+            cmd.args(args);
+            cmd.arg("--config-dir").arg(&engine.paths.dir);
+            if let Ok(child) = cmd.spawn() {
+                *guard = Some(child);
+            }
+        }
     }
 }
 
@@ -1602,13 +2017,17 @@ pub fn open_file(path: &std::path::Path) {
 }
 
 fn target_signature(engine: &Engine) -> String {
-    let mut paths: Vec<String> = engine
+    let mut labels: Vec<String> = engine
         .displays()
         .into_iter()
-        .map(|d| d.device_path)
+        .map(|d| {
+            let id = crate::display::extract_edid_id(&d.device_path)
+                .unwrap_or_else(|| d.label().to_string());
+            format!("{id}:{}", d.target_id)
+        })
         .collect();
-    paths.sort();
-    paths.join(",")
+    labels.sort();
+    labels.join(",")
 }
 
 /// In menu text a single "&" underlines the next letter and is not shown itself.
@@ -1616,17 +2035,35 @@ fn menu_text(text: &str) -> String {
     text.replace('&', "&&")
 }
 
-fn tray_tooltip(engine: &Engine, held_by: Option<&str>) -> String {
-    let active = engine.active_profile().map(|p| p.name);
-    tooltip_text(active.as_deref(), held_by)
+fn paused_minutes(st: &mut TrayState) -> u64 {
+    let secs = st
+        .auto_switch
+        .pause_remaining_secs(std::time::SystemTime::now());
+    if let Ok(mut l) = st.live.lock() {
+        l.paused_remaining_secs = (secs > 0).then_some(secs);
+    }
+    secs.div_ceil(60)
 }
 
-fn tooltip_text(active: Option<&str>, held_by: Option<&str>) -> String {
+fn sync_pause_live(st: &mut TrayState) {
+    let _ = paused_minutes(st);
+}
+
+fn tray_tooltip(engine: &Engine, held_by: Option<&str>, paused_mins: u64) -> String {
+    let active = engine.active_profile().map(|p| p.name);
+    tooltip_text(active.as_deref(), held_by, paused_mins)
+}
+
+fn tooltip_text(active: Option<&str>, held_by: Option<&str>, paused_mins: u64) -> String {
     let active = active.unwrap_or("-");
-    match held_by {
+    let mut base = match held_by {
         Some(app) => format!("Colorway — {active}, held by {app}"),
         None => format!("Colorway — {active}"),
+    };
+    if paused_mins > 0 {
+        base.push_str(&format!(", auto paused ({paused_mins}m)"));
     }
+    base
 }
 
 /// The app that keeps the active profile; also told to the pipe.
@@ -1644,9 +2081,10 @@ fn held_by(st: &TrayState) -> Option<String> {
     held
 }
 
-fn update_tray_tooltip(st: &TrayState) {
+fn update_tray_tooltip(st: &mut TrayState) {
     let held = held_by(st);
-    let tip = tray_tooltip(&st.engine, held.as_deref());
+    let paused_mins = paused_minutes(st);
+    let tip = tray_tooltip(&st.engine, held.as_deref(), paused_mins);
     let mut nid = make_nid(st.hwnd, st.icon.0);
     nid.uFlags = NIF_TIP;
     fill_wide(&mut nid.szTip, &tip);
@@ -1719,7 +2157,8 @@ fn icon_image(ico: &[u8], wanted: u32) -> Option<&[u8]> {
             w => u32::from(w),
         };
         let (size, offset) = (long(at + 8)? as usize, long(at + 12)? as usize);
-        Some((width, ico.get(offset..offset + size)?))
+        let end = offset.checked_add(size)?;
+        Some((width, ico.get(offset..end)?))
     });
     entries
         .min_by_key(|&(width, _)| (width < wanted, width.abs_diff(wanted)))
@@ -2104,10 +2543,14 @@ mod tests {
     #[test]
     fn the_tooltip_names_the_app_that_holds() {
         assert_eq!(
-            tooltip_text(Some("Game"), Some("game.exe")),
+            tooltip_text(Some("Game"), Some("game.exe"), 0),
             "Colorway — Game, held by game.exe"
         );
-        assert_eq!(tooltip_text(None, None), "Colorway — -");
+        assert_eq!(
+            tooltip_text(Some("Desktop"), None, 15),
+            "Colorway — Desktop, auto paused (15m)"
+        );
+        assert_eq!(tooltip_text(None, None, 0), "Colorway — -");
     }
 
     #[test]
@@ -2119,5 +2562,39 @@ mod tests {
         let (m2, vk2) = parse_hotkey("Strg+Umschalt+F12").unwrap();
         assert_eq!(m2, MOD_CONTROL | MOD_SHIFT);
         assert_eq!(vk2, 0x7B);
+    }
+
+    #[test]
+    fn apply_worker_coalesces_to_last_profile_and_auto_hotkey_does_not_collide() {
+        const { assert!(HOTKEY_AUTO_TOGGLE_ID > 1000) };
+        let shared = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
+        let tx = WorkerTx(Arc::clone(&shared));
+        let make = |name: &str| WorkerJob::Apply {
+            profile: ProfileDef {
+                name: name.into(),
+                hotkey: None,
+                settings: BTreeMap::new(),
+            },
+            force_lut: false,
+            reason: "test".into(),
+            quiet_if_no_change: false,
+            allow_in_lab: false,
+        };
+        tx.send(make("A")).unwrap();
+        tx.send(WorkerJob::ColorWatch).unwrap();
+        tx.send(make("B")).unwrap();
+        tx.send(WorkerJob::ColorWatch).unwrap();
+        match next_worker_job(&shared).unwrap() {
+            WorkerJob::Apply { profile, .. } => assert_eq!(profile.name, "B"),
+            _ => panic!("expected Apply(B)"),
+        }
+        assert!(matches!(
+            next_worker_job(&shared),
+            Some(WorkerJob::ColorWatch)
+        ));
+        // Shutdown must discard queued Apply jobs immediately.
+        tx.send(make("C")).unwrap();
+        tx.send(WorkerJob::Shutdown).unwrap();
+        assert!(next_worker_job(&shared).is_none());
     }
 }
