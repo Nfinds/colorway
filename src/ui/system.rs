@@ -17,9 +17,11 @@ use super::theme::{self, icon};
 use super::widgets::{self, Btn, Ring};
 
 const MCP_COMMAND: &str = "Colorway.exe --mcp";
-const MCP_TEXT: &str = "Colorway can run as a local MCP server over standard input and \
-    output. An assistant can read the status, list and apply profiles, turn auto switch on or \
-    off and assign apps. It cannot send raw monitor commands. The tray app must be running.";
+const MCP_TEXT: &str = "Colorway can run as a local MCP server over standard input and output \
+    (8 tools: get_status, get_display_info, list_profiles, apply_profile, set_auto_switch, \
+    pause_auto, assign_app, remove_assignment). Raw monitor commands, input switches, window \
+    titles, program paths, media titles and EDID serial numbers are never exposed. The tray \
+    app must be running.";
 const SAME_NAMES: &str = "The two modes need different names.";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,7 +62,7 @@ pub struct System {
     target: Option<Target>,
     /// Why "Remove detection" or its undo did not work.
     problem: Option<String>,
-    driver: Option<String>,
+    pub(super) driver: Option<String>,
     exe_path: String,
 }
 
@@ -251,6 +253,36 @@ impl App {
                     }
                 }
             });
+            ui.add_space(6.0);
+            widgets::hairline(ui);
+            ui.add_space(4.0);
+            widgets::split_row(
+                ui,
+                |ui| {
+                    ui.vertical(|ui| {
+                        widgets::text(
+                            ui,
+                            "Emergency recovery (Safe reset)",
+                            theme::strong(),
+                            widgets::tokens(ui).text,
+                        );
+                        widgets::caption(
+                            ui,
+                            "Turns GPU color off on readable SDR displays and clears the active \
+                             profile without modifying config.json.",
+                        );
+                    });
+                },
+                |ui| {
+                    let reset = Btn::new("Safe reset")
+                        .icon(icon::WARNING)
+                        .enabled_if(self.applying.is_none(), "A profile is being applied")
+                        .show(ui);
+                    if reset.clicked() {
+                        self.safe_reset();
+                    }
+                },
+            );
             if self.applying.is_some() {
                 ui.horizontal(|ui| {
                     widgets::spinner(ui);

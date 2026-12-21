@@ -161,6 +161,7 @@ impl App {
                     general,
                 } => {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(widgets::rich(&app, theme::strong(), t.text));
                         widgets::cut_label(ui, &title, theme::label(), t.muted);
                     });
@@ -287,6 +288,7 @@ impl App {
                 );
                 controls(ui, 180.0);
                 if holding {
+                    ui.add_space(6.0);
                     widgets::tag(ui, None, "Holding");
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {

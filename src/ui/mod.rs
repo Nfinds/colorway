@@ -42,7 +42,7 @@ impl DashboardTab {
         match s.to_ascii_lowercase().as_str() {
             "lab" | "farblabor" => Self::Lab,
             "auto" | "jellyfin" => Self::Auto,
-            "tools" | "status" | "log" | "learn" => Self::Tools,
+            "tools" | "status" | "log" | "learn" | "system" => Self::Tools,
             _ => Self::Overview,
         }
     }

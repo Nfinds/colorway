@@ -150,18 +150,28 @@ struct SetFlag {
 
 /// Compiler-enforced display color state. `Unreadable` must never be treated as SDR, so GPU
 /// color matrices/LUTs are never written blindly into an active HDR or switching pipeline.
+///
+/// NOTE: On Windows 11 24H2+/26H2 (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2`), `active_color_mode`
+/// (`0`=SDR, `1`=WCG/ACM, `2`=HDR) is authoritative for the live pipeline mode, whereas bits `0x20`
+/// (`highDynamicRangeUserEnabled`) and `0x80` (`wideColorUserEnabled`) reflect user preference only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayColorMode {
     Unreadable,
     Sdr {
         hdr_supported: bool,
+        hdr_user_enabled: bool,
         wcg_supported: bool,
+        wcg_user_enabled: bool,
         wcg_on: bool,
+        policy_limited: bool,
         bits: u32,
     },
     Hdr {
+        hdr_user_enabled: bool,
         wcg_supported: bool,
+        wcg_user_enabled: bool,
         wcg_on: bool,
+        policy_limited: bool,
         bits: u32,
     },
 }
@@ -193,49 +203,132 @@ impl DisplayColorMode {
             Self::Unreadable => false,
         }
     }
+
+    pub fn wcg_supported(self) -> bool {
+        match self {
+            Self::Sdr { wcg_supported, .. } | Self::Hdr { wcg_supported, .. } => wcg_supported,
+            Self::Unreadable => false,
+        }
+    }
+
+    pub fn hdr_user_enabled(self) -> bool {
+        match self {
+            Self::Sdr {
+                hdr_user_enabled, ..
+            }
+            | Self::Hdr {
+                hdr_user_enabled, ..
+            } => hdr_user_enabled,
+            Self::Unreadable => false,
+        }
+    }
+
+    pub fn wcg_user_enabled(self) -> bool {
+        match self {
+            Self::Sdr {
+                wcg_user_enabled, ..
+            }
+            | Self::Hdr {
+                wcg_user_enabled, ..
+            } => wcg_user_enabled,
+            Self::Unreadable => false,
+        }
+    }
+
+    pub fn policy_limited(self) -> bool {
+        match self {
+            Self::Sdr { policy_limited, .. } | Self::Hdr { policy_limited, .. } => policy_limited,
+            Self::Unreadable => false,
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Sdr { bits, .. } | Self::Hdr { bits, .. } => bits,
+            Self::Unreadable => 0,
+        }
+    }
 }
 
 impl std::fmt::Display for DisplayColorMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             Self::Unreadable => write!(f, "Unknown (driver/mode switch)"),
-            Self::Sdr { wcg_on, bits, .. } => {
+            Self::Sdr {
+                wcg_on,
+                policy_limited,
+                bits,
+                ..
+            } => {
                 let mode = if wcg_on { "ACM/WCG" } else { "SDR" };
+                let pol = if policy_limited {
+                    ", policy-limited"
+                } else {
+                    ""
+                };
                 write!(
                     f,
-                    "{mode} (HDR off, ACM {}, {bits} bit)",
+                    "{mode} (HDR off, ACM {}, {bits} bit{pol})",
                     if wcg_on { "on" } else { "off" }
                 )
             }
-            Self::Hdr { wcg_on, bits, .. } => write!(
-                f,
-                "HDR (HDR on, ACM {}, {bits} bit)",
-                if wcg_on { "on" } else { "off" }
-            ),
+            Self::Hdr {
+                wcg_on,
+                policy_limited,
+                bits,
+                ..
+            } => {
+                let pol = if policy_limited {
+                    ", policy-limited"
+                } else {
+                    ""
+                };
+                write!(
+                    f,
+                    "HDR (HDR on, ACM {}, {bits} bit{pol})",
+                    if wcg_on { "on" } else { "off" }
+                )
+            }
         }
     }
 }
 
 fn decode_adv_color_v2(value: u32, active_color_mode: i32, bits: u32) -> DisplayColorMode {
+    let policy_limited = (value & 0x08) != 0;
     let hdr_supported = (value & 0x10) != 0;
-    let hdr_on = (value & 0x20) != 0 || active_color_mode == 2;
+    let hdr_user_enabled = (value & 0x20) != 0;
     let wcg_supported = (value & 0x40) != 0;
-    let wcg_on = (value & 0x80) != 0 || active_color_mode == 1;
-    if hdr_on {
-        DisplayColorMode::Hdr {
+    let wcg_user_enabled = (value & 0x80) != 0;
+    // Authoritative active mode comes strictly from `active_color_mode` (0=SDR, 1=WCG/ACM, 2=HDR),
+    // never from user-preference bits `0x20` / `0x80` which can linger during mode switches.
+    match active_color_mode {
+        2 => DisplayColorMode::Hdr {
+            hdr_user_enabled,
             wcg_supported,
-            wcg_on,
+            wcg_user_enabled,
+            wcg_on: false,
+            policy_limited,
             bits,
-        }
-    } else if active_color_mode == 0 || active_color_mode == 1 {
-        DisplayColorMode::Sdr {
+        },
+        1 => DisplayColorMode::Sdr {
             hdr_supported,
+            hdr_user_enabled,
             wcg_supported,
-            wcg_on,
+            wcg_user_enabled,
+            wcg_on: true,
+            policy_limited,
             bits,
-        }
-    } else {
-        DisplayColorMode::Unreadable
+        },
+        0 => DisplayColorMode::Sdr {
+            hdr_supported,
+            hdr_user_enabled,
+            wcg_supported,
+            wcg_user_enabled,
+            wcg_on: false,
+            policy_limited,
+            bits,
+        },
+        _ => DisplayColorMode::Unreadable,
     }
 }
 
@@ -249,15 +342,21 @@ fn decode_adv_color_v1(value: u32, bits: u32) -> DisplayColorMode {
     let force_disabled = (value & 0x08) != 0;
     if supported && !force_disabled && enabled && !wide_enforced {
         DisplayColorMode::Hdr {
+            hdr_user_enabled: true,
             wcg_supported: false,
+            wcg_user_enabled: false,
             wcg_on: false,
+            policy_limited: false,
             bits,
         }
     } else {
         DisplayColorMode::Sdr {
             hdr_supported: supported && !force_disabled,
+            hdr_user_enabled: false,
             wcg_supported: wide_enforced,
+            wcg_user_enabled: wide_enforced,
             wcg_on: wide_enforced,
+            policy_limited: force_disabled,
             bits,
         }
     }
@@ -1059,6 +1158,34 @@ mod color_mode_tests {
         assert!(!decode_adv_color_v1(0b0010, 8).is_hdr());
         // Unreadable must report hdr_or_unknown = true
         assert!(DisplayColorMode::Unreadable.is_hdr_or_unknown());
+    }
+
+    #[test]
+    fn type_15_uses_active_color_mode_not_user_preference_bits() {
+        // hdrUserEnabled (0x20) is set, but active_color_mode is 0 (SDR) -> MUST report SDR, not HDR!
+        let m = decode_adv_color_v2(0x10 | 0x20 | 0x40 | 0x80, 0, 10);
+        assert!(!m.is_hdr());
+        assert!(!m.is_wcg_on());
+        assert!(m.hdr_supported());
+        assert!(m.hdr_user_enabled());
+        assert!(m.wcg_supported());
+        assert!(m.wcg_user_enabled());
+        // active_color_mode == 1 -> ACM/WCG (not HDR)
+        let w = decode_adv_color_v2(0x10 | 0x40 | 0x80, 1, 8);
+        assert!(!w.is_hdr());
+        assert!(w.is_wcg_on());
+        // active_color_mode == 2 -> HDR
+        let h = decode_adv_color_v2(0x10 | 0x20, 2, 10);
+        assert!(h.is_hdr());
+        assert_eq!(h.bits(), 10);
+        // policy bit (0x08) surfaced cleanly
+        let p = decode_adv_color_v2(0x08 | 0x10, 0, 8);
+        assert!(p.policy_limited());
+        // unknown active_color_mode -> Unreadable
+        assert_eq!(
+            decode_adv_color_v2(0x20, 99, 10),
+            DisplayColorMode::Unreadable
+        );
     }
 
     #[test]

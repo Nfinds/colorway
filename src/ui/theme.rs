@@ -260,6 +260,20 @@ fn visuals(t: Tokens, dark: bool) -> Visuals {
     v
 }
 
+/// Switches theme instantly (no CSS/egui fade flash). `None` follows Windows.
+pub fn set_theme_pref(ctx: &egui::Context, forced: Option<Theme>) {
+    ctx.set_theme(match forced {
+        Some(Theme::Dark) => ThemePreference::Dark,
+        Some(Theme::Light) => ThemePreference::Light,
+        None => ThemePreference::System,
+    });
+    ctx.all_styles_mut(|style| {
+        // Keep hover/control motion crisp without theme transition lag.
+        style.visuals.window_shadow = Shadow::NONE;
+    });
+    ctx.request_repaint();
+}
+
 /// Fonts, text styles and both themes. `forced` overrides the theme of Windows.
 pub fn install(ctx: &egui::Context, forced: Option<Theme>) {
     let (fonts, icons) = fonts();

@@ -48,9 +48,10 @@ pub fn live_result(preset: &str, report: Report) -> LabStatus {
     if report.failed {
         return LabStatus::note(report.lines.join("  "));
     }
-    let text = match report.dither_problem {
-        Some(problem) => format!("Live: {preset} ({problem})"),
-        None => format!("Live: {preset}"),
+    let text = match (report.dither_problem, report.warnings.first()) {
+        (Some(problem), _) => format!("Live: {preset} ({problem})"),
+        (None, Some(warn)) => format!("Live: {preset} ({warn})"),
+        (None, None) => format!("Live: {preset}"),
     };
     LabStatus { text, live: true }
 }
@@ -656,6 +657,7 @@ mod tests {
             lines: vec!["A: color failed".into()],
             failed: true,
             dither_problem: None,
+            warnings: Vec::new(),
         };
         let failed = live_result("Vivid", failed);
         assert_eq!(failed.shown(true), "A: color failed");

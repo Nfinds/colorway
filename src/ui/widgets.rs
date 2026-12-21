@@ -208,6 +208,7 @@ impl<'a> Btn<'a> {
     }
 
     /// Small text at the right end, for a shortcut.
+    #[allow(dead_code)]
     pub fn trailing(mut self, words: &'a str) -> Self {
         self.trailing = Some(words);
         self
@@ -226,6 +227,7 @@ impl<'a> Btn<'a> {
         self
     }
 
+    #[allow(dead_code)]
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
         self
@@ -755,6 +757,7 @@ pub fn chip(ui: &mut Ui, words: &str, selected: bool) -> Response {
 pub fn notice(ui: &mut Ui, c: char, color: Color32, words: impl Into<String>) {
     let t = tokens(ui);
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         glyph(ui, c, 16.0, color);
         text(ui, words, theme::body(), t.text);
     });
@@ -764,6 +767,7 @@ pub fn notice(ui: &mut Ui, c: char, color: Color32, words: impl Into<String>) {
 pub fn error(ui: &mut Ui, words: impl Into<String>) {
     let t = tokens(ui);
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         glyph(ui, icon::ERROR, 14.0, t.danger);
         text(ui, words, theme::label(), t.danger);
     });

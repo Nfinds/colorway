@@ -234,8 +234,17 @@ pub fn disable(display_id: u32) -> Result<(), (i32, String)> {
     let a = api().ok_or((-1, "NVAPI not available".to_string()))?;
     let mut c = Csc::new(CSC_V1);
     c.content_color_space = 2;
-    let rc = unsafe { (a.set_csc)(display_id, &mut c) };
-    if rc == 0 {
+    let mut rc = unsafe { (a.set_csc)(display_id, &mut c) };
+    // On R590+/R620 drivers, clearing via content=2/monitor=0 may return -104;
+    // try the driver's canonical neutral/inactive tuple (12/12, matrices disabled).
+    if rc == NVAPI_NOT_SUPPORTED {
+        let mut c2 = Csc::new(CSC_V1);
+        c2.content_color_space = 12;
+        c2.monitor_color_space = 12;
+        rc = unsafe { (a.set_csc)(display_id, &mut c2) };
+    }
+    if rc == 0 || (rc == NVAPI_NOT_SUPPORTED && matches!(query_active(display_id), Ok((false, _))))
+    {
         Ok(())
     } else {
         Err((rc, format!("Turn off: {}", error_text(rc))))

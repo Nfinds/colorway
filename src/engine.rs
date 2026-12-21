@@ -91,24 +91,61 @@ fn write_gpu_color(
     nvapi::apply(id, matrix, Some(adjust))
 }
 
+#[derive(Default)]
+struct PresetOutcome {
+    report: Report,
+    csc_not_supported_line: Option<String>,
+    csc_attempted: bool,
+    dither_checked: bool,
+    other_failed: bool,
+}
+
+fn merge_post_hdr_retry(mut first: PresetOutcome, retry: PresetOutcome) -> Report {
+    // Only clear the first pass's -104 error if the retry actually attempted NVAPI CSC;
+    // otherwise keep the hard failure so active_profile cannot advance silently.
+    if retry.csc_attempted {
+        if let Some(stale) = first.csc_not_supported_line.take() {
+            first.report.lines.retain(|l| l != &stale);
+        }
+        first.report.failed = first.other_failed;
+    } else if first.csc_not_supported_line.is_some() {
+        first.report.failed = true;
+    }
+    first.report.lines.extend(retry.report.lines);
+    first.report.warnings.extend(retry.report.warnings);
+    first.report.failed |= retry.report.failed;
+    if retry.dither_checked || retry.report.dither_problem.is_some() {
+        first.report.dither_problem = retry.report.dither_problem;
+    }
+    first.report
+}
+
 /// What applying did and whether a step failed. The lines are for people only.
 #[derive(Debug, Default)]
 pub struct Report {
     pub lines: Vec<String>,
-    /// A step other than dithering failed.
+    /// A hard failure (e.g. HDR/ACM/ICC/DDC switch failed or readback disagreed).
     pub failed: bool,
     /// Set apart from `failed`: without dithering the colour is on the screen all the same.
     pub dither_problem: Option<String>,
+    /// Non-fatal driver warnings (e.g. NVIDIA R590+/R620 returning `-104` on CSC during HDR switch).
+    pub warnings: Vec<String>,
 }
 
 impl Report {
+    #[allow(dead_code)]
     pub fn ok(&self) -> bool {
-        !self.failed && self.dither_problem.is_none()
+        !self.failed && self.dither_problem.is_none() && self.warnings.is_empty()
     }
 
     fn dithering_failed(&mut self, line: String) {
         self.lines.push(line.clone());
         self.dither_problem = Some(line);
+    }
+
+    fn warn(&mut self, line: String) {
+        self.lines.push(line.clone());
+        self.warnings.push(line);
     }
 
     fn done(&mut self, line: String) {
@@ -138,6 +175,7 @@ impl Report {
         self.lines.extend(other.lines);
         self.failed |= other.failed;
         self.dither_problem = self.dither_problem.take().or(other.dither_problem);
+        self.warnings.extend(other.warnings);
     }
 }
 
@@ -487,21 +525,45 @@ impl Engine {
         force: bool,
         gpu_only: bool,
     ) -> Report {
-        let mut report = Report::default();
+        self.apply_preset_inner(d, p, force, gpu_only, false).report
+    }
+
+    fn apply_preset_inner(
+        &self,
+        d: &Display,
+        p: &ColorPreset,
+        force: bool,
+        gpu_only: bool,
+        soft_not_supported: bool,
+    ) -> PresetOutcome {
+        let mut out = PresetOutcome::default();
         let dither = self.config.read().map(|c| c.dither).unwrap_or(true);
 
         let id = {
             let Ok(mut tracker) = self.color_lock.lock() else {
-                return report;
+                out.other_failed = true;
+                out.report
+                    .fail(format!("{}: internal color lock unavailable", d.label()));
+                return out;
             };
-            if d.read_color().is_hdr_or_unknown() {
-                return report;
+            let mode = d.read_color();
+            if !mode.is_readable() {
+                out.other_failed = true;
+                out.report.fail(format!(
+                    "{}: color mode unreadable, cannot apply color preset",
+                    d.label()
+                ));
+                return out;
+            }
+            if mode.is_hdr() {
+                return out;
             }
             let id = match nvapi::display_id(&d.gdi_name) {
                 Ok(id) => id,
                 Err(e) => {
-                    report.fail(format!("{}: {e}", d.label()));
-                    return report;
+                    out.other_failed = true;
+                    out.report.fail(format!("{}: {e}", d.label()));
+                    return out;
                 }
             };
 
@@ -514,6 +576,7 @@ impl Engine {
                 tracker.last_applied.get(&id),
                 force,
             );
+            out.csc_attempted = true;
             let result = match action {
                 GpuAction::Keep => Ok(false),
                 _ => write_gpu_color(id, &m, &p.adjust, action).map(|()| true),
@@ -524,11 +587,24 @@ impl Engine {
                     tracker.watch_backoff.remove(&id);
                     self.note_loaded_color(monitor_key(d), Some(&p.adjust));
                     if written {
-                        report.done(format!("{}: color \"{}\"", d.label(), p.name));
+                        out.report
+                            .done(format!("{}: color \"{}\"", d.label(), p.name));
                     }
                 }
-                Err((_rc, err)) => {
-                    report.fail(format!("{}: color \"{}\" ({err})", d.label(), p.name));
+                Err((rc, err)) => {
+                    let line = format!("{}: color \"{}\" ({err})", d.label(), p.name);
+                    if rc == nvapi::NVAPI_NOT_SUPPORTED {
+                        if soft_not_supported {
+                            out.report
+                                .warn(format!("{line} (post-HDR driver limitation)"));
+                        } else {
+                            out.csc_not_supported_line = Some(line.clone());
+                            out.report.fail(line);
+                        }
+                    } else {
+                        out.other_failed = true;
+                        out.report.fail(line);
+                    }
                 }
             }
             id
@@ -536,15 +612,16 @@ impl Engine {
         };
 
         if dither {
+            out.dither_checked = true;
             match nvapi::ensure_dither_8bit_temporal(id) {
-                Ok(Some(dm)) => report.done(format!("{}: {dm}", d.label())),
+                Ok(Some(dm)) => out.report.done(format!("{}: {dm}", d.label())),
                 Ok(None) => {}
-                Err(e) => report.dithering_failed(format!("{}: {e}", d.label())),
+                Err(e) => out.report.dithering_failed(format!("{}: {e}", d.label())),
             }
         }
 
         if gpu_only {
-            return report;
+            return out;
         }
 
         // Batched DDC session: open physical monitor handle ONCE for all 6-axis + brightness writes!
@@ -554,13 +631,16 @@ impl Engine {
             let mkey = monitor_key(d);
             if !self.ddc_backoff_allow(mkey) {
                 let wait = self.ddc_backoff_remaining_secs(mkey);
-                report.done(format!("{}: DDC/CI cooling down ({wait}s)", d.label()));
-                return report;
+                out.report
+                    .done(format!("{}: DDC/CI cooling down ({wait}s)", d.label()));
+                return out;
             }
             match d.open_ddc() {
                 None => {
                     self.ddc_record_failure(mkey);
-                    report.fail(format!("{}: DDC/CI unavailable", d.label()));
+                    out.other_failed = true;
+                    out.report
+                        .fail(format!("{}: DDC/CI unavailable", d.label()));
                 }
                 Some(sess) => {
                     let mut ddc_failed = false;
@@ -576,7 +656,8 @@ impl Engine {
                             }
                             if let Err(err) = sess.write_vcp(code, v) {
                                 ddc_failed = true;
-                                report.fail(format!("{}: {err}", d.label()));
+                                out.other_failed = true;
+                                out.report.fail(format!("{}: {err}", d.label()));
                             }
                         }
                     }
@@ -591,14 +672,15 @@ impl Engine {
                                     match sess.write_vcp(0x10, want) {
                                         Ok(()) => {
                                             self.remember_sdr_brightness(mkey, clamped_pct);
-                                            report.done(format!(
+                                            out.report.done(format!(
                                                 "{}: brightness {clamped_pct}%",
                                                 d.label()
                                             ));
                                         }
                                         Err(err) => {
                                             ddc_failed = true;
-                                            report.fail(format!("{}: {err}", d.label()));
+                                            out.other_failed = true;
+                                            out.report.fail(format!("{}: {err}", d.label()));
                                         }
                                     }
                                 } else {
@@ -606,10 +688,15 @@ impl Engine {
                                 }
                             } else {
                                 ddc_failed = true;
+                                out.other_failed = true;
+                                out.report
+                                    .fail(format!("{}: DDC brightness max is 0", d.label()));
                             }
                         } else {
                             ddc_failed = true;
-                            report.fail(format!("{}: DDC brightness read failed", d.label()));
+                            out.other_failed = true;
+                            out.report
+                                .fail(format!("{}: DDC brightness read failed", d.label()));
                         }
                     }
                     if ddc_failed {
@@ -621,7 +708,7 @@ impl Engine {
             }
         }
 
-        report
+        out
     }
 
     /// Switches off what the driver reports as active and forgets the remembered colour.
@@ -642,8 +729,13 @@ impl Engine {
     }
 
     pub fn disable_gpu_color(&self, d: &Display) -> Report {
+        self.disable_gpu_color_inner(d, false)
+    }
+
+    fn disable_gpu_color_inner(&self, d: &Display, soft_not_supported: bool) -> Report {
         let mut report = Report::default();
         let Ok(mut tracker) = self.color_lock.lock() else {
+            report.fail(format!("{}: internal color lock unavailable", d.label()));
             return report;
         };
         if d.read_color().is_hdr_or_unknown() {
@@ -652,13 +744,30 @@ impl Engine {
         let Ok(id) = nvapi::display_id(&d.gdi_name) else {
             return report;
         };
-        tracker.last_applied.remove(&id);
-        tracker.watch_backoff.remove(&id);
         let active = nvapi::query_active(id).map(|(on, _)| on);
-        let disable = || nvapi::disable(id).map_err(|(_, e)| e);
+        let mut raw_rc = 0i32;
+        let disable = || {
+            nvapi::disable(id).map_err(|(rc, e)| {
+                raw_rc = rc;
+                e
+            })
+        };
         match self.switch_off(monitor_key(d), active, disable) {
-            Ok(true) => report.done(format!("{}: GPU color off", d.label())),
-            Ok(false) => {}
+            Ok(true) => {
+                tracker.last_applied.remove(&id);
+                tracker.watch_backoff.remove(&id);
+                report.done(format!("{}: GPU color off", d.label()));
+            }
+            Ok(false) => {
+                tracker.last_applied.remove(&id);
+                tracker.watch_backoff.remove(&id);
+            }
+            Err(e) if soft_not_supported && raw_rc == nvapi::NVAPI_NOT_SUPPORTED => {
+                report.warn(format!(
+                    "{}: driver refused CSC clear ({e}); continuing HDR switch",
+                    d.label()
+                ));
+            }
             Err(e) => report.fail(format!("{}: {e}", d.label())),
         }
         report
@@ -681,7 +790,9 @@ impl Engine {
             })
             .collect();
 
-        // 1. SDR-phase: HDR off, ACM/WCG, ICC profile, DDC (skipping 0x10 if ColorPreset overrides brightness!)
+        let mut exited_hdr = std::collections::HashSet::<String>::new();
+
+        // 1. SDR-phase: wait if unreadable, HDR off + readback verify, ACM/WCG + readback verify, ICC, DDC.
         for d in &displays {
             let Some(key) = d.def.as_ref().map(|x| x.key.as_str()) else {
                 continue;
@@ -690,17 +801,53 @@ impl Engine {
                 continue;
             };
             let mut c = d.read_color();
+            if !c.is_readable() && (s.hdr.is_some() || s.wcg.is_some()) {
+                c = wait_for_color_state(
+                    d,
+                    |st| st.is_readable(),
+                    Duration::from_millis(2500),
+                    Duration::from_millis(100),
+                );
+            }
             let was_hdr = c.is_hdr();
 
-            if s.hdr == Some(false) && was_hdr {
-                let rc = d.set_hdr(false);
-                changes.switched(rc, format!("{}: HDR off (rc={rc})", d.label()));
-                wait_for_color_state(d, |st| !st.is_hdr(), Duration::from_millis(2000));
-                c = d.read_color();
+            if s.hdr == Some(false) {
+                if !c.is_readable() {
+                    changes.fail(format!(
+                        "{}: color mode unreadable, cannot turn HDR off",
+                        d.label()
+                    ));
+                } else if was_hdr {
+                    let rc = d.set_hdr(false);
+                    changes.switched(rc, format!("{}: HDR off (rc={rc})", d.label()));
+                    if rc == 0 {
+                        // Give OLED / DisplayPort handshakes up to 5 s + settle pause before NVAPI/DDC.
+                        c = wait_for_color_state(
+                            d,
+                            |st| st.is_readable() && !st.is_hdr(),
+                            Duration::from_millis(5000),
+                            Duration::from_millis(750),
+                        );
+                        if !c.is_readable() || c.is_hdr() {
+                            changes.fail(format!(
+                                "{}: HDR did not turn off (mode is now {c})",
+                                d.label()
+                            ));
+                        } else {
+                            exited_hdr.insert(key.to_string());
+                        }
+                    }
+                }
             }
 
             if let Some(want_wcg) = s.wcg {
-                if c.is_readable() && !c.is_hdr() && c.is_wcg_on() != want_wcg {
+                if !c.is_readable() && s.hdr != Some(false) {
+                    changes.fail(format!(
+                        "{}: color mode unreadable, cannot set ACM {}",
+                        d.label(),
+                        if want_wcg { "on" } else { "off" }
+                    ));
+                } else if c.is_readable() && !c.is_hdr() && c.is_wcg_on() != want_wcg {
                     let rc = d.set_wcg(want_wcg);
                     changes.switched(
                         rc,
@@ -710,11 +857,21 @@ impl Engine {
                             if want_wcg { "on" } else { "off" }
                         ),
                     );
-                    wait_for_color_state(
-                        d,
-                        |st| st.is_wcg_on() == want_wcg,
-                        Duration::from_millis(1000),
-                    );
+                    if rc == 0 {
+                        c = wait_for_color_state(
+                            d,
+                            |st| st.is_readable() && st.is_wcg_on() == want_wcg,
+                            Duration::from_millis(2000),
+                            Duration::from_millis(250),
+                        );
+                        if !c.is_readable() || c.is_wcg_on() != want_wcg {
+                            changes.fail(format!(
+                                "{}: ACM did not switch {} (mode is now {c})",
+                                d.label(),
+                                if want_wcg { "on" } else { "off" }
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -878,10 +1035,11 @@ impl Engine {
             let Some(s) = profile.settings.get(key) else {
                 continue;
             };
-            changes.add(self.apply_color_for_setting(d, s, &cfg, force_lut));
+            let just_left_hdr = exited_hdr.contains(key);
+            changes.add(self.apply_color_for_setting(d, s, &cfg, force_lut, just_left_hdr));
         }
 
-        // 3. Enable HDR (after GPU CSC has been disabled cleanly)
+        // 3. Enable HDR (after GPU CSC has been cleared or warned) with readback verification.
         for d in &displays {
             let Some(key) = d.def.as_ref().map(|x| x.key.as_str()) else {
                 continue;
@@ -889,11 +1047,46 @@ impl Engine {
             if profile.settings.get(key).and_then(|s| s.hdr) != Some(true) {
                 continue;
             }
-            let c = d.read_color();
-            if c.is_readable() && !c.is_hdr() && c.hdr_supported() {
-                let rc = d.set_hdr(true);
-                changes.switched(rc, format!("{}: HDR on (rc={rc})", d.label()));
-                wait_for_color_state(d, |st| st.is_hdr(), Duration::from_millis(2000));
+            let mut c = d.read_color();
+            if !c.is_readable() {
+                c = wait_for_color_state(
+                    d,
+                    |st| st.is_readable(),
+                    Duration::from_millis(2000),
+                    Duration::from_millis(100),
+                );
+            }
+            if !c.is_readable() {
+                changes.fail(format!(
+                    "{}: color mode unreadable, cannot enable HDR",
+                    d.label()
+                ));
+            } else if !c.is_hdr() {
+                if c.policy_limited() {
+                    changes.fail(format!("{}: HDR is blocked by Windows policy", d.label()));
+                } else if !c.hdr_supported() {
+                    changes.fail(format!(
+                        "{}: display does not report HDR support",
+                        d.label()
+                    ));
+                } else {
+                    let rc = d.set_hdr(true);
+                    changes.switched(rc, format!("{}: HDR on (rc={rc})", d.label()));
+                    if rc == 0 {
+                        let after = wait_for_color_state(
+                            d,
+                            |st| st.is_hdr(),
+                            Duration::from_millis(5000),
+                            Duration::from_millis(500),
+                        );
+                        if !after.is_hdr() {
+                            changes.fail(format!(
+                                "{}: HDR did not activate (mode is now {after})",
+                                d.label()
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -920,13 +1113,34 @@ impl Engine {
         s: &MonitorSettings,
         cfg: &AppConfig,
         force_lut: bool,
+        just_left_hdr: bool,
     ) -> Report {
         let mut report = Report::default();
-        if d.read_color().is_hdr_or_unknown() {
+        let mut mode = d.read_color();
+        if !mode.is_readable()
+            && (s.hdr == Some(true) || s.color_preset.as_deref().is_some_and(|n| !n.is_empty()))
+        {
+            mode = wait_for_color_state(
+                d,
+                |st| st.is_readable(),
+                Duration::from_millis(2000),
+                Duration::from_millis(100),
+            );
+        }
+        if !mode.is_readable() {
+            if s.hdr == Some(true) || s.color_preset.as_deref().is_some_and(|n| !n.is_empty()) {
+                report.fail(format!(
+                    "{}: color mode unreadable, cannot update GPU color",
+                    d.label()
+                ));
+            }
+            return report;
+        }
+        if mode.is_hdr() {
             return report;
         }
         if s.hdr == Some(true) {
-            return self.disable_gpu_color(d);
+            return self.disable_gpu_color_inner(d, true);
         }
         let Some(preset_name) = s.color_preset.as_deref().filter(|n| !n.is_empty()) else {
             let loaded = self.loaded_color(monitor_key(d));
@@ -956,7 +1170,17 @@ impl Engine {
             report.add(off);
             return report;
         }
-        report.add(self.apply_preset(d, preset, force_lut, false));
+        let first = self.apply_preset_inner(d, preset, force_lut, false, false);
+        let merged = if just_left_hdr && first.csc_not_supported_line.is_some() {
+            // Give NVIDIA R590+/R620 pipeline extra time to settle after HDR exit and retry CSC once
+            // without re-running DDC writes or turning successful DDC lines into failures.
+            thread::sleep(Duration::from_millis(1500));
+            let retry = self.apply_preset_inner(d, preset, true, true, true);
+            merge_post_hdr_retry(first, retry)
+        } else {
+            first.report
+        };
+        report.add(merged);
         report
     }
 
@@ -1090,14 +1314,29 @@ impl Engine {
                 continue;
             };
             let c = d.read_color();
+            if !c.is_readable() && (s.hdr.is_some() || s.wcg.is_some()) {
+                diffs.push(format!(
+                    "{}: Windows color mode could not be read",
+                    d.label()
+                ));
+            }
             if let Some(want_hdr) = s.hdr {
                 if c.is_readable() && c.is_hdr() != want_hdr {
-                    diffs.push(format!(
-                        "{}: HDR is {}, should be {}",
-                        d.label(),
-                        if c.is_hdr() { "on" } else { "off" },
-                        if want_hdr { "on" } else { "off" }
-                    ));
+                    if want_hdr && c.policy_limited() {
+                        diffs.push(format!("{}: HDR is blocked by Windows policy", d.label()));
+                    } else if want_hdr && !c.hdr_supported() {
+                        diffs.push(format!(
+                            "{}: display does not report HDR support",
+                            d.label()
+                        ));
+                    } else {
+                        diffs.push(format!(
+                            "{}: HDR is {}, should be {}",
+                            d.label(),
+                            if c.is_hdr() { "on" } else { "off" },
+                            if want_hdr { "on" } else { "off" }
+                        ));
+                    }
                 }
             }
             if let Some(want_wcg) = s.wcg {
@@ -1260,6 +1499,13 @@ impl Engine {
                     "target_id": d.target_id,
                     "color_mode": mode.to_string(),
                     "hdr_on": mode.is_hdr(),
+                    "hdr_supported": mode.hdr_supported(),
+                    "hdr_user_enabled": mode.hdr_user_enabled(),
+                    "wcg_on": mode.is_wcg_on(),
+                    "wcg_supported": mode.wcg_supported(),
+                    "wcg_user_enabled": mode.wcg_user_enabled(),
+                    "policy_limited": mode.policy_limited(),
+                    "bits": mode.bits(),
                     "gpu_color": gpu_color,
                     "brightness": brightness,
                     "brightness_bounds": [b_min, b_max],
@@ -1364,21 +1610,27 @@ impl Engine {
     }
 }
 
-/// Polls DisplayConfig briefly until the target state settles instead of sleeping blindly.
+/// Polls DisplayConfig until `predicate` holds (or timeout) and returns the final mode readback.
 fn wait_for_color_state<F: Fn(crate::display::DisplayColorMode) -> bool>(
     d: &Display,
     predicate: F,
     timeout: Duration,
-) {
+    settle: Duration,
+) -> crate::display::DisplayColorMode {
     let start = Instant::now();
+    let mut last = d.read_color();
     while start.elapsed() < timeout {
         thread::sleep(Duration::from_millis(120));
-        let st = d.read_color();
-        if st.is_readable() && predicate(st) {
-            thread::sleep(Duration::from_millis(250));
-            return;
+        last = d.read_color();
+        if predicate(last) {
+            if !settle.is_zero() {
+                thread::sleep(settle);
+                last = d.read_color();
+            }
+            return last;
         }
     }
+    last
 }
 
 #[cfg(test)]
@@ -1700,5 +1952,89 @@ mod tests {
         assert!(guard_scope.contains("\n        };"));
         assert!(dither_at < backoff_at);
         let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn merge_post_hdr_retry_keeps_done_lines_and_real_failures() {
+        // Case 1: brightness succeeded, CSC returned -104 first and warned on retry -> NOT failed.
+        let mut first = PresetOutcome::default();
+        let stale = "Dell: color \"Natural+\" (Set: -104 (NVAPI_NOT_SUPPORTED))".to_string();
+        first.csc_not_supported_line = Some(stale.clone());
+        first.report.fail(stale);
+        first.report.done("Dell: brightness 50%".to_string());
+
+        let mut retry = PresetOutcome {
+            csc_attempted: true,
+            dither_checked: true,
+            ..Default::default()
+        };
+        retry.report.warn(
+            "Dell: color \"Natural+\" (Set: -104 (NVAPI_NOT_SUPPORTED)) (post-HDR driver limitation)"
+                .to_string(),
+        );
+
+        let merged = merge_post_hdr_retry(first, retry);
+        assert!(!merged.failed);
+        assert_eq!(merged.warnings.len(), 1);
+        assert!(merged.lines.iter().any(|l| l == "Dell: brightness 50%"));
+        assert!(!merged
+            .lines
+            .iter()
+            .any(|l| l == "Dell: color \"Natural+\" (Set: -104 (NVAPI_NOT_SUPPORTED))"));
+        assert!(merged
+            .lines
+            .iter()
+            .any(|l| l.contains("(post-HDR driver limitation)")));
+
+        // Case 2: real DDC error on first pass must remain a hard failure.
+        let mut first2 = PresetOutcome::default();
+        let stale2 = "Dell: color \"Natural+\" (Set: -104 (NVAPI_NOT_SUPPORTED))".to_string();
+        first2.csc_not_supported_line = Some(stale2.clone());
+        first2.report.fail(stale2);
+        first2.other_failed = true;
+        first2.report.fail("Dell: DDC/CI unavailable".to_string());
+
+        let mut retry2 = PresetOutcome {
+            csc_attempted: true,
+            ..Default::default()
+        };
+        retry2.report.done("Dell: color \"Natural+\"".to_string());
+
+        let merged2 = merge_post_hdr_retry(first2, retry2);
+        assert!(merged2.failed);
+        assert!(merged2
+            .lines
+            .iter()
+            .any(|l| l == "Dell: DDC/CI unavailable"));
+        assert!(merged2
+            .lines
+            .iter()
+            .any(|l| l == "Dell: color \"Natural+\""));
+
+        // Case 3: skipped retry (e.g. DP mode flicker -> Unreadable) MUST NOT drop -104 failure.
+        let mut first3 = PresetOutcome::default();
+        let stale3 = "Dell: color \"Natural+\" (Set: -104 (NVAPI_NOT_SUPPORTED))".to_string();
+        first3.csc_not_supported_line = Some(stale3.clone());
+        first3.report.fail(stale3.clone());
+        first3.report.dither_problem = Some("Dell: dithering failed".into());
+        let skipped = PresetOutcome::default(); // csc_attempted = false, dither_checked = false
+        let merged3 = merge_post_hdr_retry(first3, skipped);
+        assert!(merged3.failed);
+        assert!(merged3.lines.iter().any(|l| l == &stale3));
+        assert_eq!(
+            merged3.dither_problem.as_deref(),
+            Some("Dell: dithering failed")
+        );
+
+        // Case 4: retry re-checked dithering and succeeded -> clears stale dither_problem.
+        let mut first4 = PresetOutcome::default();
+        first4.report.dither_problem = Some("Dell: dithering failed".into());
+        let retry4 = PresetOutcome {
+            csc_attempted: true,
+            dither_checked: true,
+            ..Default::default()
+        };
+        let merged4 = merge_post_hdr_retry(first4, retry4);
+        assert!(merged4.dither_problem.is_none());
     }
 }

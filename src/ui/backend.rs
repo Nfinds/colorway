@@ -29,17 +29,26 @@ pub struct MonitorSnap {
     pub mode: &'static str,
     pub bits: u32,
     pub hdr_on: bool,
+    pub hdr_supported: bool,
+    pub hdr_user_enabled: bool,
     pub acm_on: bool,
+    pub wcg_supported: bool,
+    pub policy_limited: bool,
     pub gpu: GpuColor,
     pub app_profile: String,
     pub brightness: Option<(u32, u32)>,
+    pub brightness_bounds: (i32, i32),
     pub contrast: Option<(u32, u32)>,
     /// The monitor has six-axis saturation over DDC.
     pub six_axis: bool,
+    /// Opt-in flag for DDC/CI input switching (`0x60`).
+    pub allow_input_switch: bool,
     /// The colour space of the panel, for the matrix of the preview.
     pub primaries: Primaries,
     /// The mode of the monitor's own menu, if it has a detection signature.
     pub detected_mode: Option<String>,
+    /// Anonymized EDID 1.4 + CTA-861.3 HDR metadata (no serial numbers).
+    pub edid: crate::edid::EdidInfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +79,10 @@ pub trait Backend: Send + Sync {
     /// Shows a preset on one display, as the Color Lab does while editing.
     fn preview(&self, id: &str, preset: &ColorPreset) -> LabStatus;
     fn set_brightness(&self, id: &str, percent: i32);
+    /// Opt-in DDC/CI input source switch (`0x60`). Fails cleanly unless enabled per monitor.
+    fn set_input_source(&self, id: &str, code: u8) -> Result<(), String>;
+    /// Disables GPU color on all SDR displays and clears active profile without touching config.json.
+    fn safe_reset(&self) -> Report;
     /// Reads all DDC codes. `None` if the display is not connected (any more).
     fn scan(&self, id: &str) -> Option<Scan>;
     /// Appends a learn scan to the scan notes: the text and whether it was written.
@@ -222,14 +235,21 @@ impl Backend for RealBackend {
                     mode,
                     bits,
                     hdr_on,
+                    hdr_supported: color.hdr_supported(),
+                    hdr_user_enabled: color.hdr_user_enabled(),
                     acm_on,
+                    wcg_supported: color.wcg_supported(),
+                    policy_limited: color.policy_limited(),
                     gpu: Engine::describe_gpu_color(d, &cfg),
                     app_profile: d.read_app_profile().unwrap_or_else(|| "-".into()),
                     brightness,
+                    brightness_bounds: Engine::brightness_bounds(d),
                     contrast,
                     six_axis: d.def.as_ref().is_some_and(|def| def.six_axis),
+                    allow_input_switch: d.def.as_ref().is_some_and(|def| def.allow_input_switch),
                     primaries: d.effective_primaries(),
                     detected_mode: d.detect_osd_mode(),
+                    edid: crate::display::read_edid_info(&d.device_path),
                 }
             })
             .collect()
@@ -268,12 +288,59 @@ impl Backend for RealBackend {
     fn set_brightness(&self, id: &str, percent: i32) {
         let Some(d) = self.display(id) else { return };
         let Some(session) = d.open_ddc() else { return };
+        let (lo, hi) = Engine::brightness_bounds(&d);
+        let clamped = percent.clamp(lo, hi);
         if let Some((_, max)) = session.read_vcp(0x10) {
             if max > 0 {
-                let want = (f64::from(max) * f64::from(percent.clamp(0, 100)) / 100.0).round();
-                let _ = session.write_vcp(0x10, want as u32);
+                let want = (f64::from(max) * f64::from(clamped) / 100.0).round();
+                if session.write_vcp(0x10, want as u32).is_ok() {
+                    if let Some(def) = d.def.as_ref() {
+                        self.engine.remember_sdr_brightness(&def.key, clamped);
+                    }
+                }
             }
         }
+    }
+
+    fn set_input_source(&self, id: &str, code: u8) -> Result<(), String> {
+        let d = self
+            .display(id)
+            .ok_or_else(|| "Display not found.".to_string())?;
+        let allowed = d.def.as_ref().is_some_and(|def| def.allow_input_switch);
+        let sess = d
+            .open_ddc()
+            .ok_or_else(|| "DDC/CI unavailable.".to_string())?;
+        sess.set_input_source(code, allowed)
+    }
+
+    fn safe_reset(&self) -> Report {
+        let mut rep = Report::default();
+        for d in self.engine.displays() {
+            let r = self.engine.disable_gpu_color(&d);
+            rep.lines.extend(r.lines);
+            rep.failed |= r.failed;
+            rep.warnings.extend(r.warnings);
+        }
+        if !rep.failed {
+            if let Err(e) = self.engine.update_state(|st| {
+                st.active_profile = None;
+            }) {
+                rep.failed = true;
+                rep.lines.push(format!("State reset failed: {e}"));
+            } else {
+                rep.lines.push(
+                    "GPU color disabled and active profile cleared (config.json unchanged).".into(),
+                );
+            }
+        } else {
+            rep.lines.push(
+                "Active profile and remaining GPU color entries were kept because at least one \
+                 display could not be reset."
+                    .into(),
+            );
+        }
+        let _ = ipc::send_command("reload");
+        rep
     }
 
     fn scan(&self, id: &str) -> Option<Scan> {

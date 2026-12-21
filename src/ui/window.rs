@@ -49,11 +49,11 @@ pub fn run(
     options: Options,
     script: Option<Script>,
 ) -> Result<(), String> {
-    let (width, height) = options.size.unwrap_or((980.0, 720.0));
+    let (width, height) = options.size.unwrap_or((1120.0, 740.0));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Colorway")
         .with_inner_size([width, height])
-        .with_min_inner_size([520.0, 560.0]);
+        .with_min_inner_size([520.0, 520.0]);
     let icon = include_bytes!("../../assets/icon-256.png");
     if let Ok(icon) = eframe::icon_data::from_png_bytes(icon) {
         viewport = viewport.with_icon(icon);
@@ -67,8 +67,10 @@ pub fn run(
         native,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx, options.theme);
+            let mut app = App::new(backend, cc.egui_ctx.clone(), view, lab_open);
+            app.theme_pref = options.theme;
             Ok(Box::new(Window {
-                app: App::new(backend, cc.egui_ctx.clone(), view, lab_open),
+                app,
                 script,
                 scroll: options.scroll,
                 screenshot: options.screenshot.map(Screenshot::new),

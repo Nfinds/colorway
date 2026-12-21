@@ -52,6 +52,7 @@ pub enum Pending {
     View(DashboardTab),
     /// "Re-apply active profile" and "Fix differences now", with the reason for the log.
     Reapply(&'static str),
+    SafeReset,
     Close,
 }
 
@@ -305,6 +306,10 @@ impl App {
                 // The Displays view shows how it went.
                 self.enter(DashboardTab::Overview);
                 self.reapply_active(reason);
+            }
+            Pending::SafeReset => {
+                self.enter(DashboardTab::Tools);
+                self.safe_reset();
             }
             Pending::Close => self.close_now(),
         }

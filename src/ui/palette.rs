@@ -10,6 +10,7 @@ use crate::actions::{self, Action, Snapshot};
 use super::app::{App, AssignChange, Event, Focus, Place};
 use super::automation::{assign_change, remove_change};
 use super::backend::FileKind;
+use super::color_lab::Pending;
 use super::model;
 use super::shell::{AUTO_HOTKEY, VIEWS};
 use super::system::Copied;
@@ -55,6 +56,9 @@ pub enum Run {
     RefreshLog,
     LearnScan,
     CopyMcp,
+    PauseAuto(u64),
+    CycleTheme,
+    SafeReset,
     Close,
 }
 
@@ -160,6 +164,30 @@ fn items(f: &Facts) -> Vec<Item> {
         };
         list.push(from_shared(entry, icon::BOLT, right));
     }
+    list.push(
+        item(
+            icon::BOLT,
+            "Pause auto switch (30m)",
+            "",
+            Run::PauseAuto(30),
+        )
+        .blocked_if(!f.tray, "Tray not running")
+        .blocked_if(!f.snapshot.auto_switch, "Auto switch is off"),
+    );
+    list.push(
+        item(
+            icon::BOLT,
+            "Pause auto switch (2h)",
+            "",
+            Run::PauseAuto(120),
+        )
+        .blocked_if(!f.tray, "Tray not running")
+        .blocked_if(!f.snapshot.auto_switch, "Auto switch is off"),
+    );
+    list.push(
+        item(icon::BOLT, "Resume auto switch", "", Run::PauseAuto(0))
+            .blocked_if(!f.tray, "Tray not running"),
+    );
     list.push(item(icon::BOLT, "Test a rule", "", Run::TestRule));
     list.push(item(
         icon::BOLT,
@@ -257,6 +285,21 @@ fn items(f: &Facts) -> Vec<Item> {
             .blocked_if(none, NO_DISPLAY),
     );
     list.push(item(icon::COPY, "Copy MCP command", "", Run::CopyMcp));
+    list.push(item(
+        icon::BRIGHTNESS,
+        "Switch theme (Dark / Light / Auto)",
+        "",
+        Run::CycleTheme,
+    ));
+    list.push(
+        item(
+            icon::WARNING,
+            "Safe reset (turn GPU color off)",
+            "",
+            Run::SafeReset,
+        )
+        .blocked_if(f.applying, "Applying…"),
+    );
     list.push(item(icon::CLOSE, "Close window", "Ctrl+W", Run::Close));
     list
 }
@@ -383,6 +426,16 @@ impl App {
                 self.reapply_active("window fix");
             }
             Run::TestRule => self.go_and_focus(DashboardTab::Auto, Focus::RuleTest),
+            Run::PauseAuto(mins) => self.pause_auto(mins),
+            Run::CycleTheme => self.cycle_theme(),
+            Run::SafeReset => {
+                if self.unsaved() {
+                    self.ask(Pending::SafeReset);
+                } else {
+                    self.go(DashboardTab::Tools);
+                    self.safe_reset();
+                }
+            }
             Run::TestJellyfin => {
                 self.go(DashboardTab::Auto);
                 self.automation.message = "Testing connection…".into();
