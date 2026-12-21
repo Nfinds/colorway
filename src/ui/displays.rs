@@ -906,6 +906,58 @@ impl App {
                  DDC/CI brightness still work.",
             );
         }
+        let unconfigured: Vec<String> = self
+            .monitors
+            .iter()
+            .filter(|m| m.key.is_none())
+            .map(|m| m.name.clone())
+            .collect();
+        if !unconfigured.is_empty() {
+            let mut open_scan = false;
+            widgets::panel(ui, |ui| {
+                let msg = format!(
+                    "Unconfigured display detected ({}). Run Scan displays to inspect and add it in one click.",
+                    unconfigured.join(", ")
+                );
+                let draw_msg = |ui: &mut Ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        widgets::glyph(ui, icon::INFO, 13.0, t.accent);
+                        widgets::text(ui, msg.clone(), theme::label(), t.text);
+                    });
+                };
+                let avail = ui.available_width();
+                if avail >= 640.0 {
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui(Vec2::new((avail - 165.0).max(200.0), 0.0), draw_msg);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if Btn::new("Scan displays")
+                                .icon(icon::REFRESH)
+                                .show(ui)
+                                .clicked()
+                            {
+                                open_scan = true;
+                            }
+                        });
+                    });
+                } else {
+                    draw_msg(ui);
+                    ui.add_space(6.0);
+                    if Btn::new("Scan displays")
+                        .icon(icon::REFRESH)
+                        .show(ui)
+                        .clicked()
+                    {
+                        open_scan = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            if open_scan {
+                self.go(DashboardTab::Tools);
+                self.start_display_probe();
+            }
+        }
         let avail = ui.available_width();
         let cols = if avail >= 860.0 && self.monitors.len() >= 2 {
             2

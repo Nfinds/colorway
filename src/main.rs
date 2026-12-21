@@ -271,6 +271,7 @@ fn run_cli(
                 "  Colorway.exe --verify                 Check the active profile\n",
                 "  Colorway.exe --profiles               List configured profiles\n",
                 "  Colorway.exe --displays               List displays and anonymized EDID metadata\n",
+                "  Colorway.exe --probe                  Read-only capability scan (GPU, NVAPI, MHC2, EDID, DDC)\n",
                 "  Colorway.exe --apply \"<profile>\"      Apply a profile\n",
                 "  Colorway.exe --pause <0..480>         Pause auto switch for minutes (0 resumes)\n",
                 "  Colorway.exe --input <key> <code>     Switch input (0x60, requires AllowInputSwitch)\n",
@@ -289,7 +290,7 @@ fn run_cli(
                 "<key> is a display's key from \"Monitors\" in config.json.\n",
                 "\n",
                 "Options:\n",
-                "  --json               Print structured JSON (--status, --verify, --profiles, --displays)\n",
+                "  --json               Print structured JSON (--status, --verify, --profiles, --displays, --probe)\n",
                 "  --out <file>         Write the output to a file\n",
                 "  --config-dir <dir>   Other folder for config.json/state.json\n",
                 "  --theme light|dark   Window theme instead of the Windows setting\n",
@@ -738,6 +739,109 @@ fn run_cli(
                     .unwrap_or_default()
             });
             out.push_str(&format!("Jellyfin: {}\n", jf.poll_once().text));
+        }
+        "--probe" => {
+            let engine = Engine::for_read_only_probe(paths);
+            if let Some(prob) = engine.config_problem() {
+                eprintln!("Warning: {prob}");
+            }
+            let (gpus, probes) = engine.probe_displays();
+            if json_out {
+                let payload = serde_json::json!({
+                    "gpus": gpus,
+                    "displays": probes,
+                });
+                match serde_json::to_string_pretty(&payload) {
+                    Ok(s) => out.push_str(&format!("{s}\n")),
+                    Err(e) => {
+                        eprintln!("Failed to serialize probe JSON: {e}");
+                        code = 1;
+                    }
+                }
+            } else {
+                out.push_str("GPUs:\n");
+                if gpus.is_empty() {
+                    out.push_str("  (none detected)\n");
+                }
+                for g in &gpus {
+                    let ver = g.driver_version.as_deref().unwrap_or("?");
+                    let state = if g.active { "" } else { ", inactive" };
+                    out.push_str(&format!(
+                        "  {} — {} (driver {ver}{state})\n",
+                        g.vendor, g.name
+                    ));
+                }
+                if probes.is_empty() {
+                    out.push_str("\n(no displays found)\n");
+                }
+                for p in &probes {
+                    out.push('\n');
+                    let cfg_key = p.key.as_deref().unwrap_or("unconfigured");
+                    out.push_str(&format!(
+                        "{} [{cfg_key}] ({}, target {})\n",
+                        p.name, p.gdi_name, p.target_id
+                    ));
+                    let mhc2 = match &p.mhc2 {
+                        Some(c) if c.supported => {
+                            format!(
+                                "yes ({} LUT, {}x{} matrix)",
+                                c.lut_entries, c.matrix_rows, c.matrix_cols
+                            )
+                        }
+                        Some(_) => "no".into(),
+                        None => "unknown".into(),
+                    };
+                    out.push_str(&format!("  NVAPI CSC: {}   MHC2: {mhc2}\n", p.nvapi_status));
+                    out.push_str(&format!(
+                        "  Windows: {} · HDR cap={} · ACM cap={} · policy_limited={}\n",
+                        p.mode, p.hdr_supported, p.wcg_supported, p.policy_limited
+                    ));
+                    let ver = p.edid.edid_version.as_deref().unwrap_or("-");
+                    let ck = if p.edid.checksum_ok {
+                        "OK"
+                    } else {
+                        p.edid.status
+                    };
+                    let nits = match &p.edid.hdr {
+                        Some(h) => format!(
+                            "Peak {} · Avg {} · Min {}",
+                            h.max_luminance_nits
+                                .map_or("—".into(), |v| format!("{v:.0} nits")),
+                            h.max_frame_avg_nits
+                                .map_or("—".into(), |v| format!("{v:.0} nits")),
+                            h.min_luminance_nits
+                                .map_or("—".into(), |v| format!("{v:.3} nits")),
+                        ),
+                        None => "no CTA-861.3 HDR block".into(),
+                    };
+                    out.push_str(&format!(
+                        "  EDID: {ver} · {} blocks · checksum {ck} · {nits}\n",
+                        p.edid.blocks
+                    ));
+                    let ddc = if p.ddc.cooling_down_secs > 0 {
+                        format!("cooling down ({}s)", p.ddc.cooling_down_secs)
+                    } else if p.ddc.responded {
+                        let br = p
+                            .ddc
+                            .brightness
+                            .map_or("n/a".into(), |(c, m)| format!("{c}/{m}"));
+                        let ct = p
+                            .ddc
+                            .contrast
+                            .map_or("n/a".into(), |(c, m)| format!("{c}/{m}"));
+                        format!(
+                            "yes (0x10={br}, 0x12={ct}, 6-axis={}/6)",
+                            p.ddc.six_axis_codes.len()
+                        )
+                    } else {
+                        "no response".into()
+                    };
+                    out.push_str(&format!("  DDC/CI: {ddc}\n"));
+                    if let Some(w) = p.edid.srgb_warning {
+                        out.push_str(&format!("  EDID note: {w}\n"));
+                    }
+                }
+            }
         }
         "--scan" => {
             let engine = Engine::new(paths);

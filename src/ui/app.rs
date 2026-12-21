@@ -11,6 +11,7 @@ use eframe::egui::{self, Align, Key, Modifiers, ViewportCommand};
 use crate::actions::{self, Action, Live, Snapshot};
 use crate::assign;
 use crate::config::{AppConfig, ColorPreset, ProfileDef};
+use crate::display::{DisplayProbe, GpuInfo};
 use crate::engine::Report;
 use crate::ipc;
 use crate::jellyfin::Status;
@@ -50,6 +51,11 @@ pub enum Event {
     Scanned {
         ticket: u64,
         scan: Option<Scan>,
+    },
+    Probed {
+        ticket: u64,
+        gpus: Vec<GpuInfo>,
+        probes: Vec<DisplayProbe>,
     },
     JellyfinTested(Status),
     Snapshot(Box<Snapshot>, bool),
@@ -630,6 +636,17 @@ impl App {
                     }
                 }
                 Event::Scanned { ticket, scan } => self.scanned(ticket, scan),
+                Event::Probed {
+                    ticket,
+                    gpus,
+                    probes,
+                } => {
+                    if ticket == self.system.probe_ticket {
+                        self.system.probing = false;
+                        self.system.probe_gpus = gpus;
+                        self.system.probe_results = probes;
+                    }
+                }
                 Event::JellyfinTested(status) => {
                     self.automation.message = status.text.clone();
                     self.jellyfin = status;
@@ -642,6 +659,7 @@ impl App {
                     if self.system.learn.scanning() {
                         self.system.learn.restart();
                     }
+                    self.system.probing = false;
                     self.report_problem("A background task stopped unexpectedly.".into());
                 }
                 Event::Snapshot(snapshot, tray) => {

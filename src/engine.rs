@@ -14,7 +14,9 @@ use crate::config::{
     MonitorSettings, ProfileDef,
 };
 use crate::display::{
-    nvidia_driver_version, parse_hex_u8, read_edid_info, DdcBackoff, Display, ALLOWED_INPUT_SOURCES,
+    extract_edid_id, gpu_adapters, nvidia_driver_version, parse_hex_u8, read_edid_info,
+    unique_monitor_key, DdcBackoff, DdcProbe, Display, DisplayProbe, GpuInfo,
+    ALLOWED_INPUT_SOURCES,
 };
 use crate::mhc2;
 use crate::nvapi;
@@ -23,6 +25,7 @@ struct BackoffState {
     consecutive_errors: u32,
     next_retry: Instant,
     last_error_msg: String,
+    last_error_is_nvapi: bool,
 }
 
 #[derive(Default)]
@@ -214,6 +217,13 @@ impl std::fmt::Display for GpuColor {
     }
 }
 
+fn is_nvapi_not_supported(err: &str) -> bool {
+    err.contains("NVAPI_NOT_SUPPORTED")
+        || err
+            .split(|c: char| !c.is_ascii_digit() && c != '-')
+            .any(|tok| tok == "-104")
+}
+
 fn monitor_key(d: &Display) -> &str {
     d.def.as_ref().map_or(&d.gdi_name, |def| &def.key)
 }
@@ -230,9 +240,32 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(paths: AppPaths) -> Self {
-        let discovered = Display::discover_monitor_defs();
-        let loaded = paths.load_config(discovered.clone());
-        Self::from_loaded(paths, loaded, discovered)
+        let (discovered, hdr_caps) = Display::discover_monitors_with_hdr();
+        let loaded = paths.load_config_with_caps(discovered.clone(), &hdr_caps);
+        Self::from_loaded(paths, loaded, discovered, &hdr_caps)
+    }
+
+    /// Strictly read-only engine constructor for `--probe`: never writes config, backups,
+    /// locks, state, or log files.
+    pub fn for_read_only_probe(paths: AppPaths) -> Self {
+        let (discovered, hdr_caps) = Display::discover_monitors_with_hdr();
+        let loaded = paths.read_config_for_probe(discovered.clone(), &hdr_caps);
+        let (cfg, problem) = match loaded {
+            Ok(cfg) => (cfg, None),
+            Err(e) => (
+                AppConfig::default_with_monitors_caps(discovered, &hdr_caps),
+                Some(e),
+            ),
+        };
+        let st = paths.read_state().unwrap_or_default();
+        Self {
+            paths,
+            config: RwLock::new(cfg),
+            state: RwLock::new(st),
+            lab_active: AtomicBool::new(false),
+            color_lock: Mutex::new(ColorTracker::default()),
+            config_problem: Mutex::new(problem),
+        }
     }
 
     /// Defaults stand in for a config.json that cannot be used; they are never saved.
@@ -240,12 +273,16 @@ impl Engine {
         paths: AppPaths,
         loaded: Result<AppConfig, String>,
         discovered: Vec<MonitorDef>,
+        hdr_caps: &[bool],
     ) -> Self {
         let (cfg, problem) = match loaded {
             Ok(cfg) => (cfg, None),
             Err(e) => {
                 log_msg(&e);
-                (AppConfig::default_with_monitors(discovered), Some(e))
+                (
+                    AppConfig::default_with_monitors_caps(discovered, hdr_caps),
+                    Some(e),
+                )
             }
         };
         let st = paths.load_state();
@@ -262,7 +299,7 @@ impl Engine {
     /// An engine on a given configuration, without looking at monitors.
     #[cfg(test)]
     pub(crate) fn for_test(paths: AppPaths, cfg: AppConfig) -> Self {
-        Self::from_loaded(paths, Ok(cfg), Vec::new())
+        Self::from_loaded(paths, Ok(cfg), Vec::new(), &[])
     }
 
     pub fn config_problem(&self) -> Option<String> {
@@ -271,8 +308,8 @@ impl Engine {
 
     /// An unusable config.json leaves the last configuration that worked in place.
     pub fn reload_config(&self) {
-        let discovered = Display::discover_monitor_defs();
-        let problem = match self.paths.load_config(discovered) {
+        let (discovered, hdr_caps) = Display::discover_monitors_with_hdr();
+        let problem = match self.paths.load_config_with_caps(discovered, &hdr_caps) {
             Ok(cfg) => {
                 if let Ok(mut w) = self.config.write() {
                     *w = cfg;
@@ -449,12 +486,19 @@ impl Engine {
     }
 
     pub fn ddc_backoff_allow(&self, key: &str) -> bool {
+        self.ddc_backoff_check(key).is_ok()
+    }
+
+    /// Checks DDC/CI backoff in a single lock acquisition, returning remaining cooldown seconds.
+    pub fn ddc_backoff_check(&self, key: &str) -> Result<(), u64> {
         let now = Instant::now();
-        self.color_lock
-            .lock()
-            .ok()
-            .and_then(|t| t.ddc_backoff.get(key).map(|b| b.allow(now)))
-            .unwrap_or(true)
+        match self.color_lock.lock() {
+            Ok(t) => match t.ddc_backoff.get(key) {
+                Some(b) if !b.allow(now) => Err(b.remaining_secs(now)),
+                _ => Ok(()),
+            },
+            Err(_) => Ok(()),
+        }
     }
 
     pub fn ddc_record_failure(&self, key: &str) -> u64 {
@@ -1654,6 +1698,7 @@ impl Engine {
                                     consecutive_errors: 0,
                                     next_retry: now,
                                     last_error_msg: String::new(),
+                                    last_error_is_nvapi: false,
                                 });
                         entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
                         let secs = match entry.consecutive_errors {
@@ -1737,6 +1782,7 @@ impl Engine {
                                     consecutive_errors: 0,
                                     next_retry: now,
                                     last_error_msg: String::new(),
+                                    last_error_is_nvapi: false,
                                 });
                         entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
                         let secs = match entry.consecutive_errors {
@@ -1809,6 +1855,7 @@ impl Engine {
                                             consecutive_errors: 0,
                                             next_retry: now,
                                             last_error_msg: String::new(),
+                                            last_error_is_nvapi: false,
                                         });
                                     entry.consecutive_errors =
                                         entry.consecutive_errors.saturating_add(1);
@@ -1822,6 +1869,7 @@ impl Engine {
                                     let should_log = entry.last_error_msg != mhc2_err
                                         || entry.consecutive_errors == 1;
                                     entry.last_error_msg = mhc2_err.clone();
+                                    entry.last_error_is_nvapi = false;
                                     Err((mhc2_err, should_log))
                                 }
                             }
@@ -1832,6 +1880,7 @@ impl Engine {
                                 consecutive_errors: 0,
                                 next_retry: now,
                                 last_error_msg: String::new(),
+                                last_error_is_nvapi: true,
                             });
                             entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
                             let secs = match entry.consecutive_errors {
@@ -1846,6 +1895,7 @@ impl Engine {
                             } else {
                                 entry.last_error_msg = msg.clone();
                             }
+                            entry.last_error_is_nvapi = true;
                             Err((msg, should_log))
                         }
                     }
@@ -2086,6 +2136,152 @@ impl Engine {
         out
     }
 
+    /// Strictly read-only capability scan across all connected GPUs and displays.
+    /// Never writes NVAPI CSC, DDC/CI VCP values, or ICC profiles, and exposes no serials.
+    pub fn probe_displays(&self) -> (Vec<GpuInfo>, Vec<DisplayProbe>) {
+        let gpus = gpu_adapters();
+        let cfg = self.config.read().map(|c| c.clone()).ok();
+        let existing = cfg.as_ref().map(|c| c.monitors.as_slice()).unwrap_or(&[]);
+        let displays = Display::enumerate(cfg.as_ref());
+        let mut probes = Vec::with_capacity(displays.len());
+
+        for d in &displays {
+            let color = d.read_color();
+            let edid = read_edid_info(&d.device_path);
+            let mhc2 = d.mhc2_caps();
+            let nvapi_status = match nvapi::display_id(&d.gdi_name) {
+                Err(_) if !nvapi::is_available() => "Unavailable".into(),
+                Err(e) => format!("Unavailable ({e})"),
+                Ok(id) => {
+                    let last_err = self.color_lock.lock().ok().and_then(|t| {
+                        t.watch_backoff
+                            .get(&id)
+                            .filter(|b| b.last_error_is_nvapi && !b.last_error_msg.is_empty())
+                            .map(|b| b.last_error_msg.clone())
+                    });
+                    if nvapi::circuit_tripped_for(id) {
+                        match last_err {
+                            Some(err) => {
+                                format!(
+                                    "Circuit breaker open · Set untested (read-only) · last: {err}"
+                                )
+                            }
+                            None => "Circuit breaker open · Set untested (read-only)".to_string(),
+                        }
+                    } else {
+                        let base = match nvapi::query_active(id) {
+                            Ok((true, _)) => {
+                                "Readable (active) · Set untested (read-only)".to_string()
+                            }
+                            Ok((false, _)) => {
+                                "Readable (inactive) · Set untested (read-only)".to_string()
+                            }
+                            Err(e) if is_nvapi_not_supported(&e) => {
+                                "Blocked (-104 NVAPI_NOT_SUPPORTED)".to_string()
+                            }
+                            Err(e) => format!("Error ({e})"),
+                        };
+                        match last_err {
+                            Some(err) => format!("{base} · last: {err}"),
+                            None => base,
+                        }
+                    }
+                }
+            };
+
+            let mkey = monitor_key(d);
+            let ddc = match self.ddc_backoff_check(mkey) {
+                Err(secs) => DdcProbe {
+                    responded: false,
+                    cooling_down_secs: secs,
+                    brightness: None,
+                    contrast: None,
+                    six_axis_codes: Vec::new(),
+                },
+                Ok(()) => {
+                    if let Some(sess) = d.open_ddc() {
+                        let pause = Duration::from_millis(20);
+                        let brightness = sess.read_vcp(0x10);
+                        thread::sleep(pause);
+                        let contrast = sess.read_vcp(0x12);
+                        let mut six_axis_codes = Vec::new();
+                        for code in 0x59u8..=0x5Eu8 {
+                            thread::sleep(pause);
+                            if sess.read_vcp(code).is_some() {
+                                six_axis_codes.push(code);
+                            }
+                        }
+                        let responded = brightness.is_some()
+                            || contrast.is_some()
+                            || !six_axis_codes.is_empty();
+                        if responded {
+                            self.ddc_record_success(mkey);
+                        } else {
+                            self.ddc_record_failure(mkey);
+                        }
+                        DdcProbe {
+                            responded,
+                            cooling_down_secs: 0,
+                            brightness,
+                            contrast,
+                            six_axis_codes,
+                        }
+                    } else {
+                        self.ddc_record_failure(mkey);
+                        DdcProbe {
+                            responded: false,
+                            cooling_down_secs: 0,
+                            brightness: None,
+                            contrast: None,
+                            six_axis_codes: Vec::new(),
+                        }
+                    }
+                }
+            };
+
+            let match_id = extract_edid_id(&d.device_path).unwrap_or_default();
+            let name = d.label().to_string();
+            let raw_key = if !d.friendly_name.is_empty() {
+                &d.friendly_name
+            } else if !match_id.is_empty() {
+                &match_id
+            } else {
+                "display"
+            };
+            let suggested_key = unique_monitor_key(raw_key, existing);
+            let id = if d.device_path.is_empty() {
+                format!("{}:{}", d.gdi_name, d.target_id)
+            } else {
+                d.device_path.clone()
+            };
+            let suggested_six_axis = ddc.six_axis_codes.len() == 6;
+
+            probes.push(DisplayProbe {
+                id,
+                key: d.def.as_ref().map(|x| x.key.clone()),
+                name,
+                gdi_name: d.gdi_name.clone(),
+                target_id: d.target_id,
+                match_id,
+                mode: color.to_string(),
+                bits: color.bits(),
+                hdr_supported: color.hdr_supported(),
+                hdr_on: color.is_hdr(),
+                wcg_supported: color.wcg_supported(),
+                wcg_on: color.is_wcg_on(),
+                policy_limited: color.policy_limited(),
+                nvapi_status,
+                mhc2,
+                edid,
+                ddc,
+                suggested_key,
+                suggested_primaries: d.effective_primaries(),
+                suggested_six_axis,
+            });
+        }
+        (gpus, probes)
+    }
+
     /// Anonymized JSON display inventory including EDID/CTA-861.3 metadata (no serial numbers).
     pub fn displays_json(&self) -> serde_json::Value {
         let cfg = self.config.read().map(|c| c.clone()).ok();
@@ -2308,7 +2504,7 @@ mod tests {
         let _ = fs::remove_dir_all(&paths.dir);
         let process = || {
             let cfg = AppConfig::default_with_monitors(Vec::new());
-            Engine::from_loaded(paths.clone(), Ok(cfg), Vec::new())
+            Engine::from_loaded(paths.clone(), Ok(cfg), Vec::new(), &[])
         };
         let (daemon, dashboard) = (process(), process());
         dashboard.note_loaded_color("m1", Some(&ramp(2.4)));
@@ -2324,7 +2520,7 @@ mod tests {
         let paths = AppPaths { dir };
         let _ = fs::remove_dir_all(&paths.dir);
         let cfg = AppConfig::default_with_monitors(Vec::new());
-        let engine = Engine::from_loaded(paths.clone(), Ok(cfg), Vec::new());
+        let engine = Engine::from_loaded(paths.clone(), Ok(cfg), Vec::new(), &[]);
         engine.note_loaded_color("m1", Some(&ramp(2.4)));
 
         let read_error = Err("Read: error".to_string());
@@ -2406,7 +2602,7 @@ mod tests {
         fs::create_dir_all(&paths.dir).unwrap();
         // The file is fine again by the time of saving, e.g. a lock is gone.
         fs::write(paths.config(), "{ \"Dither\": false }").unwrap();
-        let engine = Engine::from_loaded(paths.clone(), Err("locked".into()), Vec::new());
+        let engine = Engine::from_loaded(paths.clone(), Err("locked".into()), Vec::new(), &[]);
         assert_eq!(engine.config_problem().as_deref(), Some("locked"));
         assert!(engine.change_config(|c| c.dither = false).is_err());
         assert!(engine.config.read().unwrap().dither);
@@ -2424,7 +2620,7 @@ mod tests {
         let _ = fs::remove_dir_all(&paths.dir);
         fs::create_dir_all(&paths.dir).unwrap();
         let cfg = AppConfig::default_with_monitors(Vec::new());
-        let engine = Engine::from_loaded(paths.clone(), Ok(cfg), Vec::new());
+        let engine = Engine::from_loaded(paths.clone(), Ok(cfg), Vec::new(), &[]);
 
         engine.change_config(|c| c.dither = false).unwrap();
         assert!(!engine.config.read().unwrap().dither);
@@ -2445,7 +2641,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(blocked)).unwrap();
         let cfg = AppConfig::default_with_monitors(Vec::new());
-        Engine::from_loaded(AppPaths { dir }, Ok(cfg), Vec::new())
+        Engine::from_loaded(AppPaths { dir }, Ok(cfg), Vec::new(), &[])
     }
 
     #[test]

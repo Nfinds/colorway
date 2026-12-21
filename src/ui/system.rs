@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Ui};
 
-use crate::config::{ColorBackend, ModeSignature};
+use crate::config::{adopt_monitor_from_probe, ColorBackend, ModeSignature};
+use crate::display::{DisplayProbe, GpuInfo};
 use crate::modesig::{self, Scan};
 
 use super::app::{App, Event, Focus, SHOWN_FOR};
@@ -63,6 +64,12 @@ pub struct System {
     /// Why "Remove detection" or its undo did not work.
     problem: Option<String>,
     backend_problem: Option<String>,
+    pub probing: bool,
+    pub probe_ticket: u64,
+    pub probe_gpus: Vec<GpuInfo>,
+    pub probe_results: Vec<DisplayProbe>,
+    probe_error: Option<String>,
+    probe_notice: Option<String>,
     pub(super) driver: Option<String>,
     exe_path: String,
 }
@@ -77,6 +84,12 @@ impl System {
             target: None,
             problem: None,
             backend_problem: None,
+            probing: false,
+            probe_ticket: 0,
+            probe_gpus: Vec::new(),
+            probe_results: Vec::new(),
+            probe_error: None,
+            probe_notice: None,
             driver,
             exe_path,
         }
@@ -813,9 +826,277 @@ impl App {
         );
     }
 
+    pub fn start_display_probe(&mut self) {
+        if self.system.probing {
+            return;
+        }
+        self.system.probe_ticket = self.system.probe_ticket.wrapping_add(1);
+        let ticket = self.system.probe_ticket;
+        self.system.probing = true;
+        self.system.probe_error = None;
+        self.system.probe_notice = None;
+        self.spawn(move |backend| {
+            let (gpus, probes) = backend.probe_displays();
+            Event::Probed {
+                ticket,
+                gpus,
+                probes,
+            }
+        });
+    }
+
+    pub fn adopt_display(&mut self, probe: DisplayProbe) {
+        if self.system.probing {
+            return;
+        }
+        let mut assigned_key = None;
+        let saved = self.backend.change_config(&mut |cfg| {
+            let k = adopt_monitor_from_probe(cfg, &probe)?;
+            assigned_key = Some(k);
+            Ok(())
+        });
+        match saved {
+            Ok(()) => {
+                self.backend.notify("reload");
+                let key = assigned_key.unwrap_or_default();
+                self.system.probe_error = None;
+                self.system.probe_notice = Some(format!(
+                    "Added “{}” as key “{key}” in config.json.",
+                    probe.name
+                ));
+                let target_match = probe.match_id.trim();
+                for item in &mut self.system.probe_results {
+                    if item.id == probe.id
+                        || (!target_match.is_empty()
+                            && item.match_id.trim().eq_ignore_ascii_case(target_match))
+                    {
+                        item.key = Some(key.clone());
+                    }
+                }
+                self.sync();
+                self.refresh_displays();
+            }
+            Err(e) => {
+                self.system.probe_notice = None;
+                self.system.probe_error = Some(format!("Could not add monitor: {e}"));
+            }
+        }
+    }
+
+    fn probe_panel(&mut self, ui: &mut Ui) {
+        let t = widgets::tokens(ui);
+        let mut start = false;
+        let mut adopt: Option<DisplayProbe> = None;
+        widgets::panel(ui, |ui| {
+            let avail = ui.available_width();
+            let draw_btn = |ui: &mut Ui, start: &mut bool| {
+                let btn = Btn::new(if self.system.probing {
+                    "Scanning…"
+                } else {
+                    "Scan displays"
+                })
+                .icon(icon::REFRESH)
+                .enabled_if(!self.system.probing, "Display scan in progress")
+                .show(ui);
+                if btn.clicked() {
+                    *start = true;
+                }
+            };
+            if avail >= 560.0 {
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui(egui::Vec2::new((avail - 165.0).max(180.0), 0.0), |ui| {
+                        widgets::heading(ui, "Scan displays (read-only)");
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        draw_btn(ui, &mut start);
+                    });
+                });
+            } else {
+                widgets::heading(ui, "Scan displays (read-only)");
+                ui.add_space(4.0);
+                draw_btn(ui, &mut start);
+            }
+            widgets::caption(
+                ui,
+                "Checks GPU drivers, NVAPI/MHC2, Windows HDR/ACM, EDID/CTA-861.3 (no serials), \
+                 and DDC/CI brightness/contrast/6-axis without writing anything.",
+            );
+            if self.system.probing {
+                ui.horizontal(|ui| {
+                    widgets::spinner(ui);
+                    widgets::caption(ui, "Probing GPUs, EDID, MHC2 and DDC/CI…");
+                });
+            }
+            if let Some(err) = &self.system.probe_error {
+                widgets::error(ui, err.clone());
+            }
+            if let Some(note) = &self.system.probe_notice {
+                widgets::notice(ui, icon::CHECK, t.accent, note.clone());
+            }
+            if !self.system.probe_gpus.is_empty() {
+                ui.add_space(4.0);
+                let gpus: Vec<String> = self
+                    .system
+                    .probe_gpus
+                    .iter()
+                    .map(|g| {
+                        let ver = g.driver_version.as_deref().unwrap_or("?");
+                        let state = if g.active { "" } else { ", inactive" };
+                        format!("{} · {} ({ver}{state})", g.vendor, g.name)
+                    })
+                    .collect();
+                widgets::text(
+                    ui,
+                    format!("GPUs: {}", gpus.join("  |  ")),
+                    theme::number(),
+                    t.muted,
+                );
+            }
+            for p in &self.system.probe_results {
+                ui.add_space(6.0);
+                widgets::hairline(ui);
+                ui.add_space(4.0);
+                let cfg_label = p
+                    .key
+                    .as_deref()
+                    .map_or("Unconfigured".into(), |k| format!("Key: {k}"));
+                let has_match = !p.match_id.trim().is_empty();
+                let draw_title = |ui: &mut Ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        widgets::text(ui, &p.name, theme::strong(), t.text);
+                        widgets::tag(ui, None, &cfg_label);
+                    });
+                };
+                let draw_adopt = |ui: &mut Ui, adopt: &mut Option<DisplayProbe>| {
+                    if p.key.is_none() {
+                        let (enabled, reason) = if self.system.probing {
+                            (false, "Display scan in progress")
+                        } else if !has_match {
+                            (false, "No stable EDID ID available")
+                        } else {
+                            (true, "")
+                        };
+                        if Btn::new("Add to config.json")
+                            .icon(icon::ADD)
+                            .primary()
+                            .enabled_if(enabled, reason)
+                            .show(ui)
+                            .clicked()
+                        {
+                            *adopt = Some(p.clone());
+                        }
+                    }
+                };
+                let row_avail = ui.available_width();
+                if row_avail >= 600.0 {
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui(
+                            egui::Vec2::new((row_avail - 205.0).max(180.0), 0.0),
+                            draw_title,
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            draw_adopt(ui, &mut adopt);
+                        });
+                    });
+                } else {
+                    draw_title(ui);
+                    if p.key.is_none() {
+                        ui.add_space(4.0);
+                        draw_adopt(ui, &mut adopt);
+                    }
+                }
+                let mhc2 = match &p.mhc2 {
+                    Some(c) if c.supported => {
+                        format!(
+                            "yes ({} LUT · {}×{} matrix)",
+                            c.lut_entries, c.matrix_rows, c.matrix_cols
+                        )
+                    }
+                    Some(_) => "no".into(),
+                    None => "unknown".into(),
+                };
+                widgets::text(
+                    ui,
+                    format!("NVAPI CSC: {}  ·  MHC2: {mhc2}", p.nvapi_status),
+                    theme::label(),
+                    t.muted,
+                );
+                widgets::text(
+                    ui,
+                    format!(
+                        "Windows: {} · HDR supported: {} · ACM supported: {} · Policy limited: {}",
+                        p.mode,
+                        if p.hdr_supported { "yes" } else { "no" },
+                        if p.wcg_supported { "yes" } else { "no" },
+                        if p.policy_limited { "yes" } else { "no" },
+                    ),
+                    theme::label(),
+                    t.muted,
+                );
+                let ver = p.edid.edid_version.as_deref().unwrap_or("-");
+                let ck = if p.edid.checksum_ok {
+                    "OK"
+                } else {
+                    p.edid.status
+                };
+                let nits = match &p.edid.hdr {
+                    Some(h) => format!(
+                        "Peak {} · Avg {} · Min {}",
+                        h.max_luminance_nits
+                            .map_or("—".into(), |v| format!("{v:.0} nits")),
+                        h.max_frame_avg_nits
+                            .map_or("—".into(), |v| format!("{v:.0} nits")),
+                        h.min_luminance_nits
+                            .map_or("—".into(), |v| format!("{v:.3} nits")),
+                    ),
+                    None => "no CTA-861.3 HDR block".into(),
+                };
+                widgets::text(
+                    ui,
+                    format!(
+                        "EDID {ver} · {} blocks · checksum {ck} · {nits}",
+                        p.edid.blocks
+                    ),
+                    theme::number(),
+                    t.muted,
+                );
+                if let Some(w) = p.edid.srgb_warning {
+                    widgets::text(ui, w, theme::label(), t.warning);
+                }
+                let ddc = if p.ddc.cooling_down_secs > 0 {
+                    format!("cooling down ({}s)", p.ddc.cooling_down_secs)
+                } else if p.ddc.responded {
+                    let br = p
+                        .ddc
+                        .brightness
+                        .map_or("no".into(), |(c, m)| format!("{c}/{m}"));
+                    let ct = p
+                        .ddc
+                        .contrast
+                        .map_or("no".into(), |(c, m)| format!("{c}/{m}"));
+                    format!(
+                        "yes · 0x10 Brightness: {br} · 0x12 Contrast: {ct} · 6-axis (0x59..0x5E): {}/6",
+                        p.ddc.six_axis_codes.len()
+                    )
+                } else {
+                    "no response".into()
+                };
+                widgets::text(ui, format!("DDC/CI: {ddc}"), theme::label(), t.muted);
+            }
+        });
+        if start {
+            self.start_display_probe();
+        }
+        if let Some(probe) = adopt {
+            self.adopt_display(probe);
+        }
+    }
+
     pub fn system_view(&mut self, ui: &mut Ui) {
         view_header(ui, "System", |_| {});
         self.startup(ui);
+        self.probe_panel(ui);
         self.maintenance(ui);
         self.learn_panel(ui);
         self.mcp(ui);

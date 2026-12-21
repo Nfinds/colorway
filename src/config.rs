@@ -564,7 +564,18 @@ pub fn default_rules() -> Vec<AutoRule> {
 impl AppConfig {
     /// Creates a generic default configuration using discovered monitors (no hardcoded private paths).
     pub fn default_with_monitors(discovered: Vec<MonitorDef>) -> Self {
+        let hdr_supported: Vec<bool> = (0..discovered.len()).map(|idx| idx == 0).collect();
+        Self::default_with_monitors_caps(discovered, &hdr_supported)
+    }
+
+    /// Creates a default configuration enabling `Hdr: true` in the HDR profile only for
+    /// the first monitor that actually reports `hdr_supported == true`.
+    pub fn default_with_monitors_caps(discovered: Vec<MonitorDef>, hdr_supported: &[bool]) -> Self {
         let primary_key = discovered.first().map(|m| m.key.clone());
+        let hdr_primary = discovered
+            .iter()
+            .enumerate()
+            .position(|(idx, _)| hdr_supported.get(idx).copied().unwrap_or(false));
 
         let mut desktop_settings = BTreeMap::new();
         let mut vivid_settings = BTreeMap::new();
@@ -597,7 +608,7 @@ impl AppConfig {
             );
             hdr_settings.insert(
                 m.key.clone(),
-                if idx == 0 {
+                if Some(idx) == hdr_primary {
                     MonitorSettings {
                         hdr: Some(true),
                         ..Default::default()
@@ -779,11 +790,65 @@ impl AppPaths {
 
     /// Reads config.json, creating or migrating it if needed. `Err` means that an existing
     /// file could not be used: it stays as it is, and the message says why.
+    #[cfg(test)]
     pub fn load_config(&self, discovered_monitors: Vec<MonitorDef>) -> Result<AppConfig, String> {
+        let hdr: Vec<bool> = (0..discovered_monitors.len()).map(|i| i == 0).collect();
+        self.load_config_with_caps(discovered_monitors, &hdr)
+    }
+
+    /// Strictly read-only config load for `--probe`: never creates files, backups, locks,
+    /// migrations, or state updates on disk.
+    pub fn read_config_for_probe(
+        &self,
+        discovered_monitors: Vec<MonitorDef>,
+        hdr_supported: &[bool],
+    ) -> Result<AppConfig, String> {
         let bytes = match read_bounded(&self.config(), MAX_CONFIG_BYTES) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let def = AppConfig::default_with_monitors(discovered_monitors);
+                return Ok(AppConfig::default_with_monitors_caps(
+                    discovered_monitors,
+                    hdr_supported,
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "config.json cannot be read and stays unchanged: {e}"
+                ));
+            }
+        };
+        let mut cfg: AppConfig = parse_json(&bytes).map_err(|e| {
+            format!("config.json is invalid and was left untouched by --probe. {e}")
+        })?;
+        if cfg.version < CURRENT_VERSION {
+            if cfg.version == 4 {
+                migrate_v4(&mut cfg);
+            } else {
+                return Err(format!(
+                    "config.json uses legacy version {} and was left untouched by --probe.",
+                    cfg.version
+                ));
+            }
+        }
+        if !cfg.english_names {
+            cfg.rename_german_defaults();
+            cfg.english_names = true;
+        }
+        if cfg.color_presets.is_empty() {
+            cfg.color_presets = default_presets();
+        }
+        Ok(cfg)
+    }
+
+    pub fn load_config_with_caps(
+        &self,
+        discovered_monitors: Vec<MonitorDef>,
+        hdr_supported: &[bool],
+    ) -> Result<AppConfig, String> {
+        let bytes = match read_bounded(&self.config(), MAX_CONFIG_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let def = AppConfig::default_with_monitors_caps(discovered_monitors, hdr_supported);
                 return with_file_lock(&self.config(), || {
                     match read_bounded(&self.config(), MAX_CONFIG_BYTES) {
                         Ok(existing) => parse_json::<AppConfig>(&existing),
@@ -827,7 +892,7 @@ impl AppPaths {
                 migrate_v4(&mut cfg);
                 cfg
             } else {
-                AppConfig::default_with_monitors(discovered_monitors)
+                AppConfig::default_with_monitors_caps(discovered_monitors, hdr_supported)
             };
             match with_file_lock(&self.config(), || {
                 // Re-read inside lock so a concurrent migration or save is never clobbered.
@@ -1272,6 +1337,99 @@ pub fn log_msg(msg: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+fn is_control_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+        )
+}
+
+/// Adds an unconfigured display from a capability probe into `cfg` with a unique key
+/// and safe defaults (`AllowInputSwitch: false`, `Hdr: true` only when supported and no
+/// other monitor in that HDR profile already enables HDR).
+pub fn adopt_monitor_from_probe(
+    cfg: &mut AppConfig,
+    probe: &crate::display::DisplayProbe,
+) -> Result<String, String> {
+    let match_id = probe.match_id.trim();
+    if match_id.is_empty() {
+        return Err("Display has no stable EDID match identifier to store in config.json.".into());
+    }
+    if match_id.chars().count() < 3
+        || match_id.starts_with(r"\\")
+        || match_id
+            .chars()
+            .any(|c| is_control_or_bidi(c) || c.is_whitespace())
+    {
+        return Err(
+            "Display match identifier is not a stable EDID ID and cannot be saved to config.json."
+                .into(),
+        );
+    }
+    let cand_low = match_id.to_ascii_lowercase();
+    if cfg.monitors.iter().any(|m| {
+        let existing_low = m.match_str.trim().to_ascii_lowercase();
+        !existing_low.is_empty()
+            && (existing_low.contains(&cand_low) || cand_low.contains(&existing_low))
+    }) {
+        return Err("Display is already configured (or overlaps an existing match ID).".into());
+    }
+    let key = crate::display::unique_monitor_key(&probe.suggested_key, &cfg.monitors);
+    let clean_name: String = probe
+        .name
+        .chars()
+        .filter(|&c| !is_control_or_bidi(c))
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let name = if clean_name.is_empty() {
+        key.clone()
+    } else {
+        clean_name
+    };
+    cfg.monitors.push(MonitorDef {
+        key: key.clone(),
+        name,
+        match_str: match_id.to_string(),
+        primaries: Some(probe.suggested_primaries),
+        six_axis: probe.suggested_six_axis,
+        mode_signatures: Vec::new(),
+        ddc_delay_ms: 50,
+        brightness_min: 0,
+        brightness_max: 100,
+        allow_input_switch: false,
+    });
+    for p in &mut cfg.profiles {
+        let entry = if p.uses_hdr() {
+            let any_hdr_enabled = p.settings.values().any(|s| s.hdr == Some(true));
+            if probe.hdr_supported && !any_hdr_enabled {
+                MonitorSettings {
+                    hdr: Some(true),
+                    ..Default::default()
+                }
+            } else {
+                MonitorSettings {
+                    hdr: Some(false),
+                    wcg: Some(false),
+                    color_preset: Some(PRESET_NATURAL.into()),
+                    ..Default::default()
+                }
+            }
+        } else {
+            MonitorSettings {
+                hdr: Some(false),
+                wcg: Some(false),
+                sdr_icc_profile: Some("sRGB Color Space Profile.icm".into()),
+                color_preset: Some(PRESET_NATURAL.into()),
+                ddc: None,
+            }
+        };
+        p.settings.entry(key.clone()).or_insert(entry);
+    }
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -2071,5 +2229,142 @@ mod tests {
         .unwrap();
         assert!(!m.allow_input_switch);
         let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn default_with_monitors_caps_enables_hdr_only_when_supported() {
+        let mk = |key: &str, m: &str| MonitorDef {
+            key: key.into(),
+            name: key.into(),
+            match_str: m.into(),
+            primaries: None,
+            six_axis: false,
+            mode_signatures: Vec::new(),
+            ddc_delay_ms: 50,
+            brightness_min: 0,
+            brightness_max: 100,
+            allow_input_switch: false,
+        };
+        let sdr_only = AppConfig::default_with_monitors_caps(
+            vec![mk("m1", "AAA"), mk("m2", "BBB")],
+            &[false, false],
+        );
+        let hdr_prof = sdr_only.find_profile(PROFILE_HDR).unwrap();
+        assert_eq!(hdr_prof.settings["m1"].hdr, Some(false));
+        assert_eq!(hdr_prof.settings["m2"].hdr, Some(false));
+
+        let second_hdr = AppConfig::default_with_monitors_caps(
+            vec![mk("m1", "AAA"), mk("m2", "BBB")],
+            &[false, true],
+        );
+        let hdr_prof2 = second_hdr.find_profile(PROFILE_HDR).unwrap();
+        assert_eq!(hdr_prof2.settings["m1"].hdr, Some(false));
+        assert_eq!(hdr_prof2.settings["m2"].hdr, Some(true));
+    }
+
+    #[test]
+    fn adopt_monitor_from_probe_assigns_unique_key_and_rejects_duplicates() {
+        let mut cfg = AppConfig::default_with_monitors_caps(
+            vec![MonitorDef {
+                key: "demo".into(),
+                name: "Demo".into(),
+                match_str: "OLD1234".into(),
+                primaries: None,
+                six_axis: false,
+                mode_signatures: Vec::new(),
+                ddc_delay_ms: 50,
+                brightness_min: 0,
+                brightness_max: 100,
+                allow_input_switch: false,
+            }],
+            &[true],
+        );
+        let probe = crate::display::DisplayProbe {
+            id: "id-new".into(),
+            key: None,
+            name: "Demo Projector".into(),
+            gdi_name: r"\\.\DISPLAY3".into(),
+            target_id: 99,
+            match_id: "NEW5678".into(),
+            mode: "SDR".into(),
+            bits: 8,
+            hdr_supported: false,
+            hdr_on: false,
+            wcg_supported: false,
+            wcg_on: false,
+            policy_limited: false,
+            nvapi_status: "Unavailable".into(),
+            mhc2: None,
+            edid: crate::edid::parse_edid(&[]),
+            ddc: crate::display::DdcProbe {
+                responded: true,
+                cooling_down_secs: 0,
+                brightness: Some((50, 100)),
+                contrast: Some((50, 100)),
+                six_axis_codes: vec![0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E],
+            },
+            suggested_key: "demo".into(),
+            suggested_primaries: Primaries::SRGB,
+            suggested_six_axis: true,
+        };
+        let key = adopt_monitor_from_probe(&mut cfg, &probe).unwrap();
+        assert_eq!(key, "demo-2");
+        let added = cfg.monitors.iter().find(|m| m.key == "demo-2").unwrap();
+        assert!(!added.allow_input_switch);
+        assert!(added.six_axis);
+        let hdr_prof = cfg.find_profile(PROFILE_HDR).unwrap();
+        assert_eq!(hdr_prof.settings["demo-2"].hdr, Some(false));
+        assert!(adopt_monitor_from_probe(&mut cfg, &probe).is_err());
+
+        // Reject GDI fallback paths, short IDs, whitespace/control chars, and substring overlap.
+        let mut bad = probe.clone();
+        bad.match_id = r"\\.\DISPLAY3".into();
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+        bad.match_id = "AB".into();
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+        bad.match_id = "éa".into(); // 3 UTF-8 bytes, only 2 chars
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+        bad.match_id = "OLD1".into();
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+        bad.match_id = "OLD1234EXT".into();
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+        bad.match_id = "NEW 9999".into();
+        assert!(adopt_monitor_from_probe(&mut cfg, &bad).is_err());
+
+        // Control/BiDi chars are stripped from display name, and second HDR-capable monitor stays SDR
+        // when the HDR profile already has an HDR-enabled display.
+        let mut second_hdr = probe.clone();
+        second_hdr.match_id = "HDR9999".into();
+        second_hdr.name = "OLED\u{202E}\nDisplay".into();
+        second_hdr.hdr_supported = true;
+        let k2 = adopt_monitor_from_probe(&mut cfg, &second_hdr).unwrap();
+        let added2 = cfg.monitors.iter().find(|m| m.key == k2).unwrap();
+        assert_eq!(added2.name, "OLEDDisplay");
+        assert_eq!(
+            cfg.find_profile(PROFILE_HDR).unwrap().settings[&k2].hdr,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn read_config_for_probe_never_creates_or_backs_up_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "colorway-probe-ro-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AppPaths { dir: dir.clone() };
+        let cfg = paths.read_config_for_probe(Vec::new(), &[]).unwrap();
+        assert!(cfg.monitors.is_empty());
+        assert!(!dir.exists());
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(paths.config(), b"{not valid json").unwrap();
+        assert!(paths.read_config_for_probe(Vec::new(), &[]).is_err());
+        assert!(!dir.join("config.broken.json").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -28,7 +28,7 @@ use super::window::{self, Script};
 use super::{DashboardTab, Options};
 
 /// The situations the demo can show.
-pub const SCENES: [&str; 9] = [
+pub const SCENES: [&str; 10] = [
     "default",
     "details",
     "diff",
@@ -37,6 +37,7 @@ pub const SCENES: [&str; 9] = [
     "unsaved",
     "learn-wait",
     "learn-found",
+    "probe",
     "empty",
 ];
 
@@ -47,7 +48,7 @@ pub fn run(view: DashboardTab, scene: &str, options: Options) -> Result<(), Stri
     }
     let view = match scene {
         "unsaved" => DashboardTab::Lab,
-        "learn-wait" | "learn-found" => DashboardTab::Tools,
+        "learn-wait" | "learn-found" | "probe" => DashboardTab::Tools,
         _ => view,
     };
     let backend = Arc::new(DemoBackend::new(scene));
@@ -102,6 +103,12 @@ fn script(scene: &str) -> Script {
                 _ => {}
             }
             app.system.learn.step == Step::Found
+        }
+        "probe" => {
+            if !app.system.probing && app.system.probe_results.is_empty() {
+                app.start_display_probe();
+            }
+            !app.system.probe_results.is_empty()
         }
         _ => true,
     })
@@ -581,6 +588,66 @@ impl Backend for DemoBackend {
              2026-01-12 18:30:00  Configuration reloaded\n"
                 .into(),
         )
+    }
+
+    fn probe_displays(
+        &self,
+    ) -> (
+        Vec<crate::display::GpuInfo>,
+        Vec<crate::display::DisplayProbe>,
+    ) {
+        let gpus = vec![crate::display::GpuInfo {
+            vendor: "NVIDIA".into(),
+            name: "Demo GPU 9000".into(),
+            driver_version: Some("999.99".into()),
+            active: true,
+        }];
+        let probes = self
+            .read_displays()
+            .into_iter()
+            .map(|m| crate::display::DisplayProbe {
+                id: m.id.clone(),
+                key: m.key.clone(),
+                name: m.name.clone(),
+                gdi_name: m.gdi_name.clone(),
+                target_id: m.target_id,
+                match_id: m.name.to_ascii_uppercase().replace(' ', ""),
+                mode: m.mode.to_string(),
+                bits: m.bits,
+                hdr_supported: m.hdr_supported,
+                hdr_on: m.hdr_on,
+                wcg_supported: m.wcg_supported,
+                wcg_on: m.acm_on,
+                policy_limited: m.policy_limited,
+                nvapi_status: if matches!(m.gpu, GpuColor::Unreadable(_)) {
+                    "Unavailable".into()
+                } else {
+                    "Readable (inactive) · Set untested (read-only)".into()
+                },
+                mhc2: m.mhc2_supported.map(|s| crate::display::Mhc2CapsInfo {
+                    supported: s,
+                    lut_entries: if s { 4096 } else { 0 },
+                    matrix_rows: if s { 3 } else { 0 },
+                    matrix_cols: if s { 3 } else { 0 },
+                }),
+                edid: m.edid.clone(),
+                ddc: crate::display::DdcProbe {
+                    responded: m.brightness.is_some(),
+                    cooling_down_secs: 0,
+                    brightness: m.brightness,
+                    contrast: m.contrast,
+                    six_axis_codes: if m.six_axis {
+                        (0x59u8..=0x5Eu8).collect()
+                    } else {
+                        Vec::new()
+                    },
+                },
+                suggested_key: m.name.to_ascii_lowercase().replace(' ', "-"),
+                suggested_primaries: m.primaries,
+                suggested_six_axis: m.six_axis,
+            })
+            .collect();
+        (gpus, probes)
     }
 
     fn driver_version(&self) -> Option<String> {

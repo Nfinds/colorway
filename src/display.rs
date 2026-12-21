@@ -492,19 +492,22 @@ impl Display {
         }
     }
 
-    /// Discovers currently connected displays as MonitorDef entries for a fresh config.
-    pub fn discover_monitor_defs() -> Vec<MonitorDef> {
+    /// Discovers currently connected displays as MonitorDef entries plus each display's
+    /// live Windows HDR capability flag (for safe first-start defaults).
+    pub fn discover_monitors_with_hdr() -> (Vec<MonitorDef>, Vec<bool>) {
         let displays = Display::enumerate(None);
         let mut defs = Vec::new();
+        let mut hdr_caps = Vec::new();
         for (i, d) in displays.into_iter().enumerate() {
             let match_str =
                 extract_edid_id(&d.device_path).unwrap_or_else(|| format!("DISPLAY{}", i + 1));
-            let key = format!("monitor{}", i + 1);
             let name = if !d.friendly_name.is_empty() {
-                d.friendly_name
+                d.friendly_name.clone()
             } else {
                 format!("Monitor {} ({})", i + 1, match_str)
             };
+            let key = unique_monitor_key(&match_str, &defs);
+            hdr_caps.push(d.read_color().hdr_supported());
             defs.push(MonitorDef {
                 key,
                 name,
@@ -518,7 +521,7 @@ impl Display {
                 allow_input_switch: false,
             });
         }
-        defs
+        (defs, hdr_caps)
     }
 
     pub fn read_color(&self) -> DisplayColorMode {
@@ -617,7 +620,12 @@ impl Display {
                 // Microsoft docs: ColorProfileGetDisplayDefault allocates via LocalAlloc -> LocalFree
                 let _ = LocalFree(HLOCAL(ptr as *mut c_void));
                 Ok(Some(s))
-            } else if hr == 0 || hr == 2 || hr == 0x8007_0002_u32 as i32 {
+            } else if hr == 0
+                || hr == 2
+                || hr == 1168
+                || hr == 0x8007_0002_u32 as i32
+                || hr == 0x8007_0490_u32 as i32
+            {
                 Ok(None)
             } else {
                 Err(format!(
@@ -732,8 +740,8 @@ impl Display {
         }
     }
 
-    /// Queries whether Windows reports hardware color pipeline (`MHC2`) support for this display.
-    pub fn mhc2_supported(&self) -> Option<bool> {
+    /// Returns raw Windows `MHC2` hardware pipeline capabilities (LUT size & matrix shape).
+    pub fn mhc2_caps(&self) -> Option<Mhc2CapsInfo> {
         let m = mscms()?;
         let get_caps = m.get_caps?;
         let mut scope = SCOPE_USER;
@@ -749,15 +757,24 @@ impl Display {
         };
         let hr = unsafe { get_caps(scope, self.adapter, self.source_id, WCS_CAP_MHC2, &mut caps) };
         if hr == 0 {
-            Some(
-                caps.supports_mhc2 != 0
-                    && caps.csc_xyz_matrix_rows >= 3
-                    && caps.csc_xyz_matrix_columns >= 3
-                    && caps.regamma_lut_entry_count >= 2,
-            )
+            let usable = caps.supports_mhc2 != 0
+                && caps.csc_xyz_matrix_rows >= 3
+                && caps.csc_xyz_matrix_columns >= 3
+                && caps.regamma_lut_entry_count >= 2;
+            Some(Mhc2CapsInfo {
+                supported: usable,
+                lut_entries: caps.regamma_lut_entry_count,
+                matrix_rows: caps.csc_xyz_matrix_rows,
+                matrix_cols: caps.csc_xyz_matrix_columns,
+            })
         } else {
             None
         }
+    }
+
+    /// Queries whether Windows reports hardware color pipeline (`MHC2`) support for this display.
+    pub fn mhc2_supported(&self) -> Option<bool> {
+        self.mhc2_caps().map(|c| c.supported)
     }
 
     /// Installs a managed MHC2 `.icm` profile from an isolated temp directory and makes it
@@ -1353,68 +1370,296 @@ pub fn read_edid_info(device_path: &str) -> crate::edid::EdidInfo {
     }
 }
 
-/// Reads the installed NVIDIA display driver version from Registry.
-pub fn nvidia_driver_version() -> Option<String> {
-    let base: Vec<u16> =
-        "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\0"
-            .encode_utf16()
-            .collect();
-    unsafe {
-        let mut cls = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(base.as_ptr()),
-            0,
-            KEY_READ,
-            &mut cls,
-        )
-        .is_err()
-        {
-            return None;
+/// GPU adapter summary read from the Windows Display Adapters registry class.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GpuInfo {
+    pub vendor: String,
+    pub name: String,
+    pub driver_version: Option<String>,
+    pub active: bool,
+}
+
+/// Windows Hardware Color Pipeline (`MHC2`) capability readout.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Mhc2CapsInfo {
+    pub supported: bool,
+    pub lut_entries: u32,
+    pub matrix_rows: u32,
+    pub matrix_cols: u32,
+}
+
+/// Read-only DDC/CI capability probe results for one display.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct DdcProbe {
+    pub responded: bool,
+    pub cooling_down_secs: u64,
+    pub brightness: Option<(u32, u32)>,
+    pub contrast: Option<(u32, u32)>,
+    pub six_axis_codes: Vec<u8>,
+}
+
+/// Full anonymized read-only capability scan for one connected display (no serial numbers).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DisplayProbe {
+    #[serde(skip)]
+    pub id: String,
+    pub key: Option<String>,
+    pub name: String,
+    pub gdi_name: String,
+    pub target_id: u32,
+    pub match_id: String,
+    pub mode: String,
+    pub bits: u32,
+    pub hdr_supported: bool,
+    pub hdr_on: bool,
+    pub wcg_supported: bool,
+    pub wcg_on: bool,
+    pub policy_limited: bool,
+    pub nvapi_status: String,
+    pub mhc2: Option<Mhc2CapsInfo>,
+    pub edid: crate::edid::EdidInfo,
+    pub ddc: DdcProbe,
+    pub suggested_key: String,
+    pub suggested_primaries: Primaries,
+    pub suggested_six_axis: bool,
+}
+
+/// Builds a sanitized, collision-free monitor key against existing `MonitorDef` entries.
+pub fn unique_monitor_key(raw: &str, existing: &[MonitorDef]) -> String {
+    let mut base: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while base.contains("--") {
+        base = base.replace("--", "-");
+    }
+    let base = base.trim_matches('-');
+    let base = if base.is_empty() {
+        "display"
+    } else {
+        let cut = base[..base.len().min(24)].trim_end_matches('-');
+        if cut.is_empty() {
+            "display"
+        } else {
+            cut
         }
-        let mut idx = 0u32;
-        let mut found = None;
+    };
+    let taken = |cand: &str| existing.iter().any(|m| m.key.eq_ignore_ascii_case(cand));
+    if !taken(base) {
+        return base.to_string();
+    }
+    let mut n = 2u32;
+    loop {
+        let cand = format!("{base}-{n}");
+        if !taken(&cand) {
+            return cand;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+fn contains_ascii_word(haystack_upper: &str, needle_upper: &str) -> bool {
+    haystack_upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == needle_upper)
+}
+
+fn match_vendor_field(field: &str) -> Option<&'static str> {
+    let up = field.to_ascii_uppercase();
+    if contains_ascii_word(&up, "NVIDIA") {
+        Some("NVIDIA")
+    } else if contains_ascii_word(&up, "AMD")
+        || up.contains("ADVANCED MICRO DEVICES")
+        || contains_ascii_word(&up, "RADEON")
+        || contains_ascii_word(&up, "ATI")
+    {
+        Some("AMD")
+    } else if contains_ascii_word(&up, "INTEL") {
+        Some("Intel")
+    } else {
+        None
+    }
+}
+
+fn classify_gpu_vendor(provider: &str, desc: &str) -> &'static str {
+    match_vendor_field(provider)
+        .or_else(|| match_vendor_field(desc))
+        .unwrap_or("Other")
+}
+
+/// Validates a `DISPLAY_DEVICEW.DeviceKey` path and extracts its HKLM-relative `Control\Video` subkey.
+fn hklm_video_subkey(device_key: &str) -> Option<&str> {
+    const PREFIX: &str = r"\Registry\Machine\";
+    let rest = device_key
+        .get(..PREFIX.len())
+        .filter(|head| head.eq_ignore_ascii_case(PREFIX))
+        .map_or(device_key, |_| &device_key[PREFIX.len()..]);
+    const VIDEO_ROOT: &str = r"System\CurrentControlSet\Control\Video\";
+    let ok = rest
+        .get(..VIDEO_ROOT.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(VIDEO_ROOT));
+    (ok && !rest.contains('\0')).then_some(rest)
+}
+
+fn read_gpu_from_key(k: HKEY, active: bool) -> Option<GpuInfo> {
+    let provider = reg_read_string(k, "ProviderName").unwrap_or_default();
+    let desc = reg_read_string(k, "DriverDesc").unwrap_or_default();
+    let version = reg_read_string(k, "DriverVersion").and_then(normalize_driver_version);
+    if desc.is_empty() && provider.is_empty() {
+        return None;
+    }
+    let vendor = classify_gpu_vendor(&provider, &desc).to_string();
+    let name = if desc.is_empty() { provider } else { desc };
+    Some(GpuInfo {
+        vendor,
+        name,
+        driver_version: version,
+        active,
+    })
+}
+
+fn push_dedup_gpu(out: &mut Vec<GpuInfo>, info: GpuInfo) {
+    if let Some(existing) = out.iter_mut().find(|g| {
+        g.vendor == info.vendor && g.name == info.name && g.driver_version == info.driver_version
+    }) {
+        existing.active |= info.active;
+    } else {
+        out.push(info);
+    }
+}
+
+fn gpu_adapters_from_display_devices() -> Vec<GpuInfo> {
+    let mut out: Vec<GpuInfo> = Vec::new();
+    unsafe {
+        let mut i = 0u32;
         loop {
-            let mut name_buf = [0u16; 64];
-            let mut name_len = name_buf.len() as u32;
-            if RegEnumKeyExW(
-                cls,
-                idx,
-                windows::core::PWSTR(name_buf.as_mut_ptr()),
-                &mut name_len,
-                None,
-                windows::core::PWSTR::null(),
-                None,
-                None,
-            )
-            .is_err()
-            {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(PCWSTR::null(), i, &mut dd, 0).as_bool() {
                 break;
             }
-            idx += 1;
-            let sub = utf16_z(&name_buf[..name_len as usize]);
-            if sub.parse::<u32>().is_err() {
+            i += 1;
+            let key = utf16_z(&dd.DeviceKey);
+            let Some(rel) = hklm_video_subkey(&key) else {
                 continue;
-            }
-            let sub_w: Vec<u16> = sub.encode_utf16().chain(Some(0)).collect();
+            };
+            let active = (dd.StateFlags & 0x1) != 0;
+            let rel_w = wide_z(rel);
             let mut k = HKEY::default();
-            if RegOpenKeyExW(cls, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut k).is_ok() {
-                let provider = reg_read_string(k, "ProviderName");
-                if provider
-                    .as_deref()
-                    .map(|p| p.to_ascii_uppercase().contains("NVIDIA"))
-                    .unwrap_or(false)
-                {
-                    found = reg_read_string(k, "DriverVersion");
-                    let _ = RegCloseKey(k);
-                    break;
-                }
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(rel_w.as_ptr()),
+                0,
+                KEY_READ,
+                &mut k,
+            )
+            .is_ok()
+            {
+                let info = read_gpu_from_key(k, active);
                 let _ = RegCloseKey(k);
+                if let Some(info) = info {
+                    push_dedup_gpu(&mut out, info);
+                }
             }
         }
-        let _ = RegCloseKey(cls);
-        found
     }
+    out
+}
+
+fn normalize_driver_version(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "?" {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Lists present GPU display adapters (NVIDIA, AMD, Intel, other) with exact live driver versions.
+/// Prefers `EnumDisplayDevicesW.DeviceKey` (`Control\Video\{GUID}\XXXX`) so stale same-model
+/// driver subkeys under `Class\{4d36e968-...}` can never shadow the active driver version.
+pub fn gpu_adapters() -> Vec<GpuInfo> {
+    let mut out = gpu_adapters_from_display_devices();
+    if out.is_empty() {
+        let base: Vec<u16> =
+            "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\0"
+                .encode_utf16()
+                .collect();
+        unsafe {
+            let mut cls = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(base.as_ptr()),
+                0,
+                KEY_READ,
+                &mut cls,
+            )
+            .is_ok()
+            {
+                let mut idx = 0u32;
+                loop {
+                    let mut name_buf = [0u16; 64];
+                    let mut name_len = name_buf.len() as u32;
+                    if RegEnumKeyExW(
+                        cls,
+                        idx,
+                        windows::core::PWSTR(name_buf.as_mut_ptr()),
+                        &mut name_len,
+                        None,
+                        windows::core::PWSTR::null(),
+                        None,
+                        None,
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    idx += 1;
+                    let sub = utf16_z(&name_buf[..name_len as usize]);
+                    if sub.len() != 4 || !sub.bytes().all(|b| b.is_ascii_digit()) {
+                        continue;
+                    }
+                    let sub_w = wide_z(&sub);
+                    let mut k = HKEY::default();
+                    if RegOpenKeyExW(cls, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut k).is_ok() {
+                        let info = read_gpu_from_key(k, false);
+                        let _ = RegCloseKey(k);
+                        if let Some(info) = info {
+                            push_dedup_gpu(&mut out, info);
+                        }
+                    }
+                }
+                let _ = RegCloseKey(cls);
+            }
+        }
+    }
+    out.sort_by_key(|g| {
+        (
+            !g.active,
+            match g.vendor.as_str() {
+                "NVIDIA" => 0,
+                "AMD" => 1,
+                "Intel" => 2,
+                _ => 3,
+            },
+        )
+    });
+    out
+}
+
+/// Reads the installed NVIDIA display driver version from the active/present adapter.
+pub fn nvidia_driver_version() -> Option<String> {
+    gpu_adapters()
+        .into_iter()
+        .find_map(|g| (g.vendor == "NVIDIA").then_some(g.driver_version).flatten())
 }
 
 #[cfg(test)]
@@ -1501,6 +1746,63 @@ mod color_mode_tests {
         assert!(parse_hex_u8("+10").is_err());
         assert!(parse_hex_u8("-10").is_err());
         assert!(parse_hex_u8("").is_err());
+    }
+
+    #[test]
+    fn unique_monitor_key_and_gpu_vendor_classify_cleanly() {
+        let existing = vec![MonitorDef {
+            key: "dell-aw3423dw".into(),
+            name: "Dell".into(),
+            match_str: "DELA1E4".into(),
+            primaries: None,
+            six_axis: false,
+            mode_signatures: Vec::new(),
+            ddc_delay_ms: 50,
+            brightness_min: 0,
+            brightness_max: 100,
+            allow_input_switch: false,
+        }];
+        assert_eq!(
+            unique_monitor_key("Dell AW3423DW", &existing),
+            "dell-aw3423dw-2"
+        );
+        assert_eq!(unique_monitor_key("   ///  ", &[]), "display");
+        assert_eq!(
+            unique_monitor_key("abcdefghijklmnopqrstuvw-xyz", &[]),
+            "abcdefghijklmnopqrstuvw"
+        );
+        assert_eq!(classify_gpu_vendor("NVIDIA", "GeForce RTX"), "NVIDIA");
+        assert_eq!(
+            classify_gpu_vendor("Advanced Micro Devices, Inc.", "RX 9070"),
+            "AMD"
+        );
+        assert_eq!(
+            classify_gpu_vendor("Intel Corporation", "Arc B580"),
+            "Intel"
+        );
+        assert_eq!(classify_gpu_vendor("Microsoft", "Basic Display"), "Other");
+        assert_eq!(
+            classify_gpu_vendor("StreamDaemon", "Virtual Display"),
+            "Other"
+        );
+        assert_eq!(
+            classify_gpu_vendor("Acme", "Intelligent Display Adapter"),
+            "Other"
+        );
+        assert_eq!(normalize_driver_version("".into()), None);
+        assert_eq!(normalize_driver_version("?".into()), None);
+        assert_eq!(
+            normalize_driver_version("32.0.16.2147".into()),
+            Some("32.0.16.2147".into())
+        );
+        assert_eq!(
+            hklm_video_subkey(
+                r"\Registry\Machine\System\CurrentControlSet\Control\Video\{ABC}\0000"
+            ),
+            Some(r"System\CurrentControlSet\Control\Video\{ABC}\0000")
+        );
+        assert_eq!(hklm_video_subkey(r"\Registry\Machine\SOFTWARE\Evil"), None);
+        assert_eq!(hklm_video_subkey(""), None);
     }
 
     #[test]

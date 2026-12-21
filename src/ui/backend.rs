@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::color_math::Primaries;
 use crate::config::{log_msg, AppConfig, ColorPreset, ProfileDef};
-use crate::display::{nvidia_driver_version, Display};
+use crate::display::{nvidia_driver_version, Display, DisplayProbe, GpuInfo};
 use crate::engine::{Engine, GpuColor, Report};
 use crate::ipc;
 use crate::jellyfin::{self, JellyfinWatch};
@@ -74,6 +74,8 @@ pub trait Backend: Send + Sync {
     fn change_config(&self, change: Change) -> Result<(), String>;
 
     fn read_displays(&self) -> Vec<MonitorSnap>;
+    /// Strictly read-only capability scan across GPUs and connected displays.
+    fn probe_displays(&self) -> (Vec<GpuInfo>, Vec<DisplayProbe>);
     /// How the displays differ from the active profile.
     fn differences(&self) -> Vec<String>;
     fn apply(&self, profile: &ProfileDef, force: bool, reason: &str) -> Report;
@@ -263,6 +265,10 @@ impl Backend for RealBackend {
                 }
             })
             .collect()
+    }
+
+    fn probe_displays(&self) -> (Vec<GpuInfo>, Vec<DisplayProbe>) {
+        self.engine.probe_displays()
     }
 
     fn differences(&self) -> Vec<String> {
