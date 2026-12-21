@@ -119,8 +119,8 @@ pub struct App {
     pub apply_result: Option<(String, Instant)>,
     /// A failure that has no place of its own in the current view.
     pub notice: Option<(String, Instant)>,
-    /// A brightness waiting to be written: display, percent, due time.
-    pub brightness: Option<(String, i32, Instant)>,
+    /// Brightness writes waiting to be flushed per display id: `(percent, due)`.
+    pub brightness: std::collections::BTreeMap<String, (i32, Instant)>,
 
     /// The state of the tray and whether it came from a running one.
     pub snapshot: Option<(Snapshot, bool)>,
@@ -202,7 +202,7 @@ impl App {
             apply_errors: Vec::new(),
             apply_result: None,
             notice: None,
-            brightness: None,
+            brightness: std::collections::BTreeMap::new(),
             snapshot: None,
             undo: None,
             assign_error: None,
@@ -489,7 +489,8 @@ impl App {
     fn applied(&mut self, profile: &str, report: Report) {
         self.applying = None;
         self.applied_at = Some(self.ctx.input(|i| i.time));
-        if report.ok() {
+        let ok = report.ok();
+        if ok {
             let text = model::applied_sentence(profile, &report.lines);
             self.apply_result = Some((text, Instant::now() + SHOWN_FOR));
         } else {
@@ -515,7 +516,14 @@ impl App {
             self.lab_stale = true;
         }
         if let Some(next) = self.queued.take() {
-            self.choose_profile(&next);
+            // Issue #1: never wipe errors of a failed apply or replace an open discard prompt.
+            if ok && !self.unsaved() {
+                self.choose_profile(&next);
+            } else if !ok {
+                self.report_problem(format!(
+                    "Queued switch to \"{next}\" was paused because \"{profile}\" failed."
+                ));
+            }
         }
     }
 
@@ -525,15 +533,20 @@ impl App {
         let mut next: Option<Instant> = None;
         let mut wait = |until: Instant| next = Some(next.map_or(until, |n| n.min(until)));
 
-        if let Some((_, _, due)) = self.brightness {
-            if now >= due {
-                if let Some((id, percent, _)) = self.brightness.take() {
-                    let backend = Arc::clone(&self.backend);
-                    thread::spawn(move || backend.set_brightness(&id, percent));
-                }
-            } else {
-                wait(due);
+        let due_ids: Vec<String> = self
+            .brightness
+            .iter()
+            .filter(|(_, (_, due))| now >= *due)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due_ids {
+            if let Some((percent, _)) = self.brightness.remove(&id) {
+                let backend = Arc::clone(&self.backend);
+                thread::spawn(move || backend.set_brightness(&id, percent));
             }
+        }
+        for (_, due) in self.brightness.values() {
+            wait(*due);
         }
         if let Some(due) = self.lab.live_at {
             if now >= due {

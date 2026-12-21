@@ -383,7 +383,7 @@ impl Engine {
         let Ok(mut tracker) = self.color_lock.lock() else {
             return report;
         };
-        if d.read_color().hdr_on {
+        if d.read_color().is_hdr_or_unknown() {
             return report;
         }
         let id = match nvapi::display_id(&d.gdi_name) {
@@ -437,33 +437,38 @@ impl Engine {
         let want_six = d.def.as_ref().map(|x| x.six_axis).unwrap_or(false) && p.six_axis.is_some();
         let want_bright = p.brightness_percent.is_some();
         if want_six || want_bright {
-            if let Some(sess) = d.open_ddc() {
-                if let (true, Some(six)) = (
-                    d.def.as_ref().map(|x| x.six_axis).unwrap_or(false),
-                    p.six_axis,
-                ) {
-                    for (i, &raw) in six.iter().enumerate() {
-                        let code = 0x59 + i as u8;
-                        let v = raw.clamp(0, 255) as u32;
-                        if sess.read_vcp(code).map(|(c, _)| c) == Some(v) {
-                            continue;
-                        }
-                        if let Err(err) = sess.write_vcp(code, v) {
-                            report.fail(format!("{}: {err}", d.label()));
+            match d.open_ddc() {
+                None => {
+                    report.fail(format!("{}: DDC/CI unavailable", d.label()));
+                }
+                Some(sess) => {
+                    if let (true, Some(six)) = (
+                        d.def.as_ref().map(|x| x.six_axis).unwrap_or(false),
+                        p.six_axis,
+                    ) {
+                        for (i, &raw) in six.iter().enumerate() {
+                            let code = 0x59 + i as u8;
+                            let v = raw.clamp(0, 255) as u32;
+                            if sess.read_vcp(code).map(|(c, _)| c) == Some(v) {
+                                continue;
+                            }
+                            if let Err(err) = sess.write_vcp(code, v) {
+                                report.fail(format!("{}: {err}", d.label()));
+                            }
                         }
                     }
-                }
-                if let Some(pct) = p.brightness_percent {
-                    if let Some((cur, max)) = sess.read_vcp(0x10) {
-                        if max > 0 {
-                            let want =
-                                ((max as f64) * (pct.clamp(0, 100) as f64) / 100.0).round() as u32;
-                            if cur != want {
-                                match sess.write_vcp(0x10, want) {
-                                    Ok(()) => {
-                                        report.done(format!("{}: brightness {pct}%", d.label()))
+                    if let Some(pct) = p.brightness_percent {
+                        if let Some((cur, max)) = sess.read_vcp(0x10) {
+                            if max > 0 {
+                                let want = ((max as f64) * (pct.clamp(0, 100) as f64) / 100.0)
+                                    .round() as u32;
+                                if cur != want {
+                                    match sess.write_vcp(0x10, want) {
+                                        Ok(()) => {
+                                            report.done(format!("{}: brightness {pct}%", d.label()))
+                                        }
+                                        Err(err) => report.fail(format!("{}: {err}", d.label())),
                                     }
-                                    Err(err) => report.fail(format!("{}: {err}", d.label())),
                                 }
                             }
                         }
@@ -497,7 +502,7 @@ impl Engine {
         let Ok(mut tracker) = self.color_lock.lock() else {
             return report;
         };
-        if d.read_color().hdr_on {
+        if d.read_color().is_hdr_or_unknown() {
             return report;
         }
         let Ok(id) = nvapi::display_id(&d.gdi_name) else {
@@ -542,15 +547,15 @@ impl Engine {
             };
             let mut c = d.read_color();
 
-            if s.hdr == Some(false) && c.ok && c.hdr_on {
+            if s.hdr == Some(false) && c.is_hdr() {
                 let rc = d.set_hdr(false);
                 changes.switched(rc, format!("{}: HDR off (rc={rc})", d.label()));
-                wait_for_color_state(d, |st| !st.hdr_on, Duration::from_millis(2000));
+                wait_for_color_state(d, |st| !st.is_hdr(), Duration::from_millis(2000));
                 c = d.read_color();
             }
 
             if let Some(want_wcg) = s.wcg {
-                if c.ok && !c.hdr_on && c.wcg_on != want_wcg {
+                if c.is_readable() && !c.is_hdr() && c.is_wcg_on() != want_wcg {
                     let rc = d.set_wcg(want_wcg);
                     changes.switched(
                         rc,
@@ -562,7 +567,7 @@ impl Engine {
                     );
                     wait_for_color_state(
                         d,
-                        |st| st.wcg_on == want_wcg,
+                        |st| st.is_wcg_on() == want_wcg,
                         Duration::from_millis(1000),
                     );
                 }
@@ -597,18 +602,21 @@ impl Engine {
                 .is_some();
 
             if let Some(ref ddc_map) = s.ddc {
-                if !c.hdr_on && s.hdr != Some(true) && !ddc_map.is_empty() {
-                    if let Some(sess) = d.open_ddc() {
-                        for (k, &v) in ddc_map {
-                            let Ok(code) = parse_hex_u8(k) else { continue };
-                            if code == 0x10 && preset_sets_brightness {
-                                continue;
+                if !c.is_hdr_or_unknown() && s.hdr != Some(true) && !ddc_map.is_empty() {
+                    match d.open_ddc() {
+                        None => changes.fail(format!("{}: DDC/CI unavailable", d.label())),
+                        Some(sess) => {
+                            for (k, &v) in ddc_map {
+                                let Ok(code) = parse_hex_u8(k) else { continue };
+                                if code == 0x10 && preset_sets_brightness {
+                                    continue;
+                                }
+                                if sess.read_vcp(code).map(|(cur, _)| cur) == Some(v) {
+                                    continue;
+                                }
+                                let line = format!("{}: DDC {k}={v}", d.label());
+                                changes.written(line, sess.write_vcp(code, v));
                             }
-                            if sess.read_vcp(code).map(|(cur, _)| cur) == Some(v) {
-                                continue;
-                            }
-                            let line = format!("{}: DDC {k}={v}", d.label());
-                            changes.written(line, sess.write_vcp(code, v));
                         }
                     }
                 }
@@ -635,15 +643,17 @@ impl Engine {
                 continue;
             }
             let c = d.read_color();
-            if c.ok && !c.hdr_on && c.hdr_supported {
+            if c.is_readable() && !c.is_hdr() && c.hdr_supported() {
                 let rc = d.set_hdr(true);
                 changes.switched(rc, format!("{}: HDR on (rc={rc})", d.label()));
-                wait_for_color_state(d, |st| st.hdr_on, Duration::from_millis(2000));
+                wait_for_color_state(d, |st| st.is_hdr(), Duration::from_millis(2000));
             }
         }
 
-        // The profile is applied even if this fails, which `update_state` logs.
-        let _ = self.update_state(|st| st.active_profile = Some(profile.name.clone()));
+        // Only advance active_profile when the apply completed without hard failures.
+        if !changes.failed {
+            let _ = self.update_state(|st| st.active_profile = Some(profile.name.clone()));
+        }
 
         let summary = if changes.lines.is_empty() {
             "everything already matched".to_string()
@@ -665,7 +675,7 @@ impl Engine {
         force_lut: bool,
     ) -> Report {
         let mut report = Report::default();
-        if d.read_color().hdr_on {
+        if d.read_color().is_hdr_or_unknown() {
             return report;
         }
         if s.hdr == Some(true) {
@@ -727,7 +737,7 @@ impl Engine {
             let Some(ref preset_name) = s.color_preset else {
                 continue;
             };
-            if preset_name.is_empty() || d.read_color().hdr_on {
+            if preset_name.is_empty() || d.read_color().is_hdr_or_unknown() {
                 continue;
             }
             let Some(preset) = cfg.find_preset(preset_name) else {
@@ -832,21 +842,21 @@ impl Engine {
             };
             let c = d.read_color();
             if let Some(want_hdr) = s.hdr {
-                if c.ok && c.hdr_on != want_hdr {
+                if c.is_readable() && c.is_hdr() != want_hdr {
                     diffs.push(format!(
                         "{}: HDR is {}, should be {}",
                         d.label(),
-                        if c.hdr_on { "on" } else { "off" },
+                        if c.is_hdr() { "on" } else { "off" },
                         if want_hdr { "on" } else { "off" }
                     ));
                 }
             }
             if let Some(want_wcg) = s.wcg {
-                if c.ok && !c.hdr_on && c.wcg_on != want_wcg {
+                if c.is_readable() && !c.is_hdr() && c.is_wcg_on() != want_wcg {
                     diffs.push(format!(
                         "{}: ACM is {}, should be {}",
                         d.label(),
-                        if c.wcg_on { "on" } else { "off" },
+                        if c.is_wcg_on() { "on" } else { "off" },
                         if want_wcg { "on" } else { "off" }
                     ));
                 }
@@ -868,7 +878,7 @@ impl Engine {
                 }
             }
             if let Some(ref preset_name) = s.color_preset {
-                if !preset_name.is_empty() && s.hdr != Some(true) && !(c.ok && c.hdr_on) {
+                if !preset_name.is_empty() && s.hdr != Some(true) && !c.is_hdr_or_unknown() {
                     if let Some(p) = cfg.find_preset(preset_name) {
                         if !Self::gpu_matches(&d, p)
                             && !d
@@ -1003,7 +1013,7 @@ impl Engine {
 }
 
 /// Polls DisplayConfig briefly until the target state settles instead of sleeping blindly.
-fn wait_for_color_state<F: Fn(&crate::display::ColorState) -> bool>(
+fn wait_for_color_state<F: Fn(crate::display::DisplayColorMode) -> bool>(
     d: &Display,
     predicate: F,
     timeout: Duration,
@@ -1012,7 +1022,7 @@ fn wait_for_color_state<F: Fn(&crate::display::ColorState) -> bool>(
     while start.elapsed() < timeout {
         thread::sleep(Duration::from_millis(120));
         let st = d.read_color();
-        if st.ok && predicate(&st) {
+        if st.is_readable() && predicate(st) {
             thread::sleep(Duration::from_millis(250));
             return;
         }
@@ -1193,7 +1203,7 @@ mod tests {
 
     #[test]
     fn a_learn_scan_that_cannot_be_written_says_so() {
-        let engine = blocked_engine("learn", "lern-scans.txt");
+        let engine = blocked_engine("learn", "learn-scans.txt");
         let scan = BTreeMap::from([(0x10u8, (1u32, 100u32))]);
         let (text, saved) =
             engine.learn_scan_diff("Monitor A", "before", "after", &BTreeMap::new(), &scan);

@@ -78,6 +78,8 @@ pub struct JellyfinWatch {
     running: AtomicBool,
     local_ips: HashSet<String>,
     range_cache: Mutex<HashMap<String, (String, bool)>>,
+    http_session: Mutex<Option<usize>>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl JellyfinWatch {
@@ -107,6 +109,8 @@ impl JellyfinWatch {
             running: AtomicBool::new(false),
             local_ips,
             range_cache: Mutex::new(HashMap::new()),
+            http_session: Mutex::new(None),
+            worker: Mutex::new(None),
         })
     }
 
@@ -115,7 +119,7 @@ impl JellyfinWatch {
             return;
         }
         let me = Arc::clone(self);
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("jellyfin-watch".into())
             .spawn(move || {
                 let (lock, cvar) = &*me.stop;
@@ -134,6 +138,9 @@ impl JellyfinWatch {
                 }
             })
             .ok();
+        if let Ok(mut w) = self.worker.lock() {
+            *w = handle;
+        }
     }
 
     pub fn shutdown(&self) {
@@ -141,6 +148,14 @@ impl JellyfinWatch {
         if let Ok(mut stop) = lock.lock() {
             *stop = true;
             cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.lock().ok().and_then(|mut w| w.take()) {
+            let _ = handle.join();
+        }
+        if let Some(ptr) = self.http_session.lock().ok().and_then(|mut s| s.take()) {
+            unsafe {
+                let _ = WinHttpCloseHandle(ptr as *mut std::ffi::c_void);
+            }
         }
     }
 
@@ -193,7 +208,12 @@ impl JellyfinWatch {
             return Ok(());
         };
 
-        let body = http_get(&cfg.url, "/Sessions?activeWithinSeconds=120", &key)?;
+        let body = http_get(
+            Some(&self.http_session),
+            &cfg.url,
+            "/Sessions?activeWithinSeconds=120",
+            &key,
+        )?;
         let sessions: Value =
             serde_json::from_str(&body).map_err(|e| format!("invalid JSON response: {e}"))?;
 
@@ -274,9 +294,11 @@ impl JellyfinWatch {
         let streams = if let Some(arr) = item.get("MediaStreams").and_then(|v| v.as_array()) {
             Some(arr)
         } else if let Some(item_id) = id {
+            let encoded = percent_encode_query(item_id);
             let body = http_get(
+                Some(&self.http_session),
                 &cfg.url,
-                &format!("/Items?ids={item_id}&fields=MediaStreams&enableImages=false"),
+                &format!("/Items?ids={encoded}&fields=MediaStreams&enableImages=false"),
                 key,
             )?;
             extra_doc = serde_json::from_str(&body).ok();
@@ -302,7 +324,7 @@ impl JellyfinWatch {
                     .and_then(|v| v.as_str())
                     .or_else(|| st.get("VideoRange").and_then(|v| v.as_str()))
                     .unwrap_or("SDR");
-                let is_hdr = !kind.to_ascii_uppercase().starts_with("SDR") && kind != "Unknown";
+                let is_hdr = is_hdr_range(kind);
                 result = (kind.to_string(), is_hdr);
                 break;
             }
@@ -345,8 +367,43 @@ impl Drop for WinHttpHandle {
     }
 }
 
-/// Native WinHTTP GET request (zero async/TLS crate bloat, 3 s timeout, HTTP & HTTPS).
-fn http_get(base_url: &str, path: &str, api_key: &str) -> Result<String, String> {
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn is_hdr_range(kind: &str) -> bool {
+    let k = kind.trim().to_ascii_uppercase();
+    k.starts_with("HDR") || k.starts_with("DOVI") || k.starts_with("HLG") || k.starts_with("PQ")
+}
+
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn validate_api_key(api_key: &str) -> Result<(), String> {
+    if api_key
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == b'"' || b < 0x20)
+    {
+        return Err("API key contains invalid header characters".into());
+    }
+    Ok(())
+}
+
+/// Native WinHTTP GET request (zero async/TLS crate bloat, 3 s timeout, 4 MiB body cap).
+fn http_get(
+    session_cache: Option<&Mutex<Option<usize>>>,
+    base_url: &str,
+    path: &str,
+    api_key: &str,
+) -> Result<String, String> {
+    validate_api_key(api_key)?;
     let full = format!("{}{}", base_url.trim_end_matches('/'), path);
     let url_w: Vec<u16> = full.encode_utf16().chain(Some(0)).collect();
 
@@ -365,21 +422,46 @@ fn http_get(base_url: &str, path: &str, api_key: &str) -> Result<String, String>
         WinHttpCrackUrl(&url_w[..url_w.len() - 1], 0, &mut comps)
             .map_err(|e| format!("Invalid URL: {e}"))?;
 
-        let ua: Vec<u16> = "Colorway/1.0\0".encode_utf16().collect();
-        let h_session = WinHttpHandle(WinHttpOpen(
-            PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ));
-        if h_session.0.is_null() {
-            return Err("WinHttpOpen failed".into());
-        }
-        let _ = WinHttpSetTimeouts(h_session.0, 2000, 2000, 3000, 3000);
+        let _temp_session;
+        let h_session_raw = if let Some(cache) = session_cache {
+            let mut slot = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = *slot {
+                existing as *mut std::ffi::c_void
+            } else {
+                let ua: Vec<u16> = "Colorway/1.0\0".encode_utf16().collect();
+                let h = WinHttpOpen(
+                    PCWSTR(ua.as_ptr()),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    0,
+                );
+                if h.is_null() {
+                    return Err("WinHttpOpen failed".into());
+                }
+                let _ = WinHttpSetTimeouts(h, 2000, 2000, 3000, 3000);
+                *slot = Some(h as usize);
+                h
+            }
+        } else {
+            let ua: Vec<u16> = "Colorway/1.0\0".encode_utf16().collect();
+            let h = WinHttpOpen(
+                PCWSTR(ua.as_ptr()),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            );
+            if h.is_null() {
+                return Err("WinHttpOpen failed".into());
+            }
+            let _ = WinHttpSetTimeouts(h, 2000, 2000, 3000, 3000);
+            _temp_session = WinHttpHandle(h);
+            h
+        };
 
         let h_connect = WinHttpHandle(WinHttpConnect(
-            h_session.0,
+            h_session_raw,
             PCWSTR(host_buf.as_ptr()),
             comps.nPort,
             0,
@@ -417,14 +499,15 @@ fn http_get(base_url: &str, path: &str, api_key: &str) -> Result<String, String>
 
         let mut status_code: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
-        let _ = WinHttpQueryHeaders(
+        WinHttpQueryHeaders(
             h_req.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some(&mut status_code as *mut u32 as *mut _),
             &mut status_len,
             std::ptr::null_mut(),
-        );
+        )
+        .map_err(|e| format!("could not read HTTP status ({e})"))?;
         if status_code == 401 {
             return Err("key rejected (401)".into());
         }
@@ -437,6 +520,9 @@ fn http_get(base_url: &str, path: &str, api_key: &str) -> Result<String, String>
             let mut avail = 0u32;
             if WinHttpQueryDataAvailable(h_req.0, &mut avail).is_err() || avail == 0 {
                 break;
+            }
+            if body.len().saturating_add(avail as usize) > MAX_RESPONSE_BYTES {
+                return Err("server response exceeded 4 MiB limit".into());
             }
             let mut chunk = vec![0u8; avail as usize];
             let mut read = 0u32;
@@ -484,5 +570,21 @@ mod tests {
             });
         }
         assert_eq!(watch.neutral_line(), "Jellyfin playback");
+    }
+
+    #[test]
+    fn query_encoding_header_guard_and_hdr_allowlist() {
+        assert_eq!(percent_encode_query("a&b#c %1"), "a%26b%23c%20%251");
+        assert!(validate_api_key("abc-123").is_ok());
+        assert!(validate_api_key("bad\r\nX-Test: 1").is_err());
+        assert!(validate_api_key("bad\"quote").is_err());
+        assert!(is_hdr_range("HDR10"));
+        assert!(is_hdr_range("DOVIWithHDR10"));
+        assert!(is_hdr_range("HLG"));
+        assert!(is_hdr_range("PQ"));
+        assert!(!is_hdr_range("SDR"));
+        assert!(!is_hdr_range("Unknown"));
+        assert!(!is_hdr_range("unknown"));
+        assert!(!is_hdr_range(""));
     }
 }

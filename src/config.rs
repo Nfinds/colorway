@@ -696,7 +696,13 @@ impl AppPaths {
         self.dir.join("log.txt")
     }
     pub fn learn_log(&self) -> PathBuf {
-        self.dir.join("lern-scans.txt")
+        let new = self.dir.join("learn-scans.txt");
+        let old = self.dir.join("lern-scans.txt");
+        if !new.exists() && old.exists() {
+            old
+        } else {
+            new
+        }
     }
 
     /// Reads config.json, creating or migrating it if needed. `Err` means that an existing
@@ -988,7 +994,13 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
-    let result = fs::write(&tmp, bytes)
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    let result = write_res
         .map_err(|e| format!("write {tmp:?}: {e}"))
         .and_then(|()| {
             retry(|| fs::rename(&tmp, path)).map_err(|e| format!("replace {path:?}: {e}"))

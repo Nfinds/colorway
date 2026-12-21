@@ -53,7 +53,7 @@ pub fn run(
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Colorway")
         .with_inner_size([width, height])
-        .with_min_inner_size([520.0, 480.0]);
+        .with_min_inner_size([520.0, 560.0]);
     let icon = include_bytes!("../../assets/icon-256.png");
     if let Ok(icon) = eframe::icon_data::from_png_bytes(icon) {
         viewport = viewport.with_icon(icon);

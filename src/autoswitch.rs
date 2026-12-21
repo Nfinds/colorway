@@ -76,11 +76,12 @@ pub enum SwitchReason {
 }
 
 impl SwitchReason {
-    /// The wording in log.txt for a switch of the automatic.
+    /// The wording in log.txt for a switch of the automatic. Media titles are redacted.
     pub fn log_text(&self) -> String {
         match self {
             Self::Rule { rule, app } => format!("{rule}: {app}"),
             Self::Default => "no game or movie in the foreground".into(),
+            Self::Jellyfin { range, .. } => format!("Jellyfin playback ({range})"),
             other => other.to_string(),
         }
     }
@@ -1635,5 +1636,16 @@ mod tests {
         for ms in [0, 60_000] {
             assert_eq!(s.see(ms, "Desktop", GAME, "game.exe"), None);
         }
+    }
+
+    #[test]
+    fn jellyfin_log_text_redacts_media_title() {
+        let r = SwitchReason::Jellyfin {
+            title: "Private Secret Film".into(),
+            range: "HDR10".into(),
+        };
+        let log = r.log_text();
+        assert_eq!(log, "Jellyfin playback (HDR10)");
+        assert!(!log.contains("Secret"));
     }
 }

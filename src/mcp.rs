@@ -18,6 +18,8 @@ const INVALID_REQUEST: i32 = -32600;
 const UNKNOWN_METHOD: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+
 /// Answers until `input` ends. `tray` sends one pipe command, see `ipc::request`.
 pub fn serve(
     mut input: impl BufRead,
@@ -27,8 +29,25 @@ pub fn serve(
     let mut line = Vec::new();
     loop {
         line.clear();
-        if input.read_until(b'\n', &mut line)? == 0 {
+        let n = std::io::Read::take(input.by_ref(), (MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
             return Ok(());
+        }
+        if line.len() > MAX_LINE_BYTES && !line.ends_with(b"\n") {
+            // Drain remainder of oversized line so the next message stays aligned.
+            let mut sink = Vec::new();
+            loop {
+                sink.clear();
+                let r = std::io::Read::take(input.by_ref(), 65_536).read_until(b'\n', &mut sink)?;
+                if r == 0 || sink.ends_with(b"\n") {
+                    break;
+                }
+            }
+            let reply = error(Value::Null, INVALID_REQUEST, "message too large");
+            writeln!(output, "{reply}")?;
+            output.flush()?;
+            continue;
         }
         let message = line.trim_ascii();
         if message.is_empty() {

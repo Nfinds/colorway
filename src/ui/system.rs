@@ -351,12 +351,12 @@ impl App {
     fn learn_wait_return(&mut self, ui: &mut Ui) {
         let t = widgets::tokens(ui);
         match &self.system.learn.notes_error {
-            None => widgets::notice(ui, icon::CHECK, t.text, "Saved to lern-scans.txt"),
+            None => widgets::notice(ui, icon::CHECK, t.text, "Saved to learn-scans.txt"),
             Some(e) => widgets::notice(
                 ui,
                 icon::ERROR,
                 t.danger,
-                format!("Could not write lern-scans.txt: {e}"),
+                format!("Could not write learn-scans.txt: {e}"),
             ),
         }
         egui::Frame::none()

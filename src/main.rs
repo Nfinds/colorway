@@ -15,6 +15,7 @@ mod modesig;
 mod nvapi;
 mod tray;
 mod ui;
+mod winutil;
 
 use std::fs;
 use std::path::PathBuf;
@@ -133,17 +134,23 @@ fn main() {
             }
             "--status-ui" => {
                 let engine = Arc::new(Engine::new(paths));
-                let _ = ui::run_dashboard(engine, DashboardTab::Overview, window);
+                if let Err(e) = ui::run_dashboard(engine, DashboardTab::Overview, window) {
+                    log_msg(&format!("UI error: {e}"));
+                }
                 return;
             }
             "--jellyfin-ui" => {
                 let engine = Arc::new(Engine::new(paths));
-                let _ = ui::run_dashboard(engine, DashboardTab::Auto, window);
+                if let Err(e) = ui::run_dashboard(engine, DashboardTab::Auto, window) {
+                    log_msg(&format!("UI error: {e}"));
+                }
                 return;
             }
             "--learn-ui" => {
                 let engine = Arc::new(Engine::new(paths));
-                let _ = ui::run_dashboard(engine, DashboardTab::Tools, window);
+                if let Err(e) = ui::run_dashboard(engine, DashboardTab::Tools, window) {
+                    log_msg(&format!("UI error: {e}"));
+                }
                 return;
             }
             _ => {}
@@ -230,6 +237,7 @@ fn run_cli(args: &[String], paths: AppPaths, out_file: Option<&std::path::Path>)
                 "  Colorway.exe --csc-off <key>          Turn the GPU CSC off\n",
                 "  Colorway.exe --csc-test <key> <sat> <sec> [gamut]\n",
                 "  Colorway.exe --color-apply <key> <preset>\n",
+                "  Colorway.exe --safe-reset             Disable GPU color and clear active profile\n",
                 "  Colorway.exe --color-math             Self-test of the color math\n",
                 "  Colorway.exe --jellyfin               Query Jellyfin once\n",
                 "  Colorway.exe --scan <key>             Read all DDC codes\n",
@@ -454,6 +462,7 @@ fn run_cli(args: &[String], paths: AppPaths, out_file: Option<&std::path::Path>)
             match (disp, preset) {
                 (Some(cd), Some(cp)) => {
                     let r = engine.apply_preset(&cd, &cp, true, false).lines;
+                    let _ = ipc::send_command("reload");
                     if r.is_empty() {
                         out.push_str("nothing changed\n");
                     } else {
@@ -484,6 +493,34 @@ fn run_cli(args: &[String], paths: AppPaths, out_file: Option<&std::path::Path>)
                     code = 2;
                 }
             }
+        }
+        "--safe-reset" => {
+            let engine = Engine::new(paths);
+            for d in engine.displays() {
+                let rep = engine.disable_gpu_color(&d);
+                if rep.lines.is_empty() {
+                    out.push_str(&format!(
+                        "{}: GPU color already off or skipped\n",
+                        d.label()
+                    ));
+                } else {
+                    out.push_str(&rep.lines.join("\n"));
+                    out.push('\n');
+                }
+                if rep.failed {
+                    code = 1;
+                }
+            }
+            if let Err(e) = engine.update_state(|st| {
+                st.active_profile = None;
+                st.gpu_color.clear();
+            }) {
+                out.push_str(&format!("State reset failed: {e}\n"));
+                code = 1;
+            } else {
+                out.push_str("Active profile cleared (config.json unchanged).\n");
+            }
+            let _ = ipc::send_command("reload");
         }
         "--jellyfin" => {
             let engine = Arc::new(Engine::new(paths));
@@ -523,9 +560,14 @@ fn run_cli(args: &[String], paths: AppPaths, out_file: Option<&std::path::Path>)
 
     if let Some(f) = out_file {
         if let Some(parent) = f.parent() {
-            let _ = fs::create_dir_all(parent);
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
         }
-        let _ = fs::write(f, out.as_bytes());
+        if let Err(e) = fs::write(f, out.as_bytes()) {
+            eprintln!("Could not write output file: {e}");
+            return 1;
+        }
     } else {
         print!("{out}");
     }

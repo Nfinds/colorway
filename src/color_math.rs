@@ -267,14 +267,41 @@ pub fn gamut_to_native(native: Primaries) -> Mat3 {
     m
 }
 
+fn finite_clamp(v: f64, default: f64, lo: f64, hi: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+impl ColorAdjust {
+    /// Replaces non-finite values with defaults and clamps every parameter into a safe range
+    /// before building an NVAPI CSC matrix or LUT.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            gamut: finite_clamp(self.gamut, 0.0, 0.0, 1.0),
+            saturation: finite_clamp(self.saturation, 1.0, 0.0, 2.0),
+            hue: finite_clamp(self.hue, 0.0, -180.0, 180.0),
+            warmth: finite_clamp(self.warmth, 0.0, -1.0, 1.0),
+            tint: finite_clamp(self.tint, 0.0, -1.0, 1.0),
+            gamma: finite_clamp(self.gamma, 2.2, 0.5, 4.0),
+            contrast: finite_clamp(self.contrast, 1.0, 0.1, 3.0),
+            black_lift: finite_clamp(self.black_lift, 0.0, 0.0, 0.2),
+            shadows: finite_clamp(self.shadows, 0.0, -1.0, 1.0),
+        }
+    }
+}
+
 /// Complete linear color conversion matrix: sRGB content -> native monitor RGB.
 pub fn build_matrix(a: &ColorAdjust, native: Primaries) -> Mat3 {
+    let a = a.sanitized();
     let native = if native.is_valid() {
         native
     } else {
         Primaries::SRGB
     };
-    let gamut = lerp(&gamut_to_native(native), &IDENTITY, a.gamut.clamp(0.0, 1.0));
+    let gamut = lerp(&gamut_to_native(native), &IDENTITY, a.gamut);
     let m = mul(&hue_rotate(a.hue), &saturation(a.saturation));
     let m = mul(&gamut, &m);
     mul(&white_balance(a.warmth, a.tint), &m)
@@ -297,25 +324,27 @@ pub fn linear_to_srgb(v: f64) -> f64 {
 }
 
 pub fn regamma(a: &ColorAdjust, lin: f64) -> f64 {
-    let lin = lin.clamp(0.0, 1.0);
+    let a = a.sanitized();
+    let lin = finite_clamp(lin, 0.0, 0.0, 1.0);
     let mut v = linear_to_srgb(lin).powf(a.gamma / 2.2);
     v = 0.5 + (v - 0.5) * a.contrast;
     if a.shadows.abs() > 1e-6 {
         v += a.shadows * 0.15 * v * (1.0 - v).powi(3) * 4.0;
     }
     v = a.black_lift + (1.0 - a.black_lift) * v;
-    v.clamp(0.0, 1.0)
+    finite_clamp(v, 0.0, 0.0, 1.0)
 }
 
 pub const LUT_SIZE: usize = 1024;
 
 /// Builds interleaved [degamma(1024x3), regamma(1024x3)] f32 buffer for NVAPI CSC V2.
 pub fn build_lut_buffer(a: &ColorAdjust) -> Vec<f32> {
+    let a = a.sanitized();
     let mut buf = vec![0.0f32; 2 * LUT_SIZE * 3];
     for i in 0..LUT_SIZE {
         let x = i as f64 / (LUT_SIZE - 1) as f64;
         let d = srgb_to_linear(x) as f32;
-        let r = regamma(a, x) as f32;
+        let r = regamma(&a, x) as f32;
         for ch in 0..3 {
             buf[i * 3 + ch] = d;
             buf[(LUT_SIZE + i) * 3 + ch] = r;
@@ -420,6 +449,30 @@ mod tests {
             let x = i as f64 / 100.0;
             let back = regamma(&neutral, srgb_to_linear(x));
             assert!((back - x).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn sanitize_blocks_nan_inf_and_extreme_values() {
+        let bad = ColorAdjust {
+            gamut: f64::NAN,
+            saturation: f64::INFINITY,
+            hue: f64::NEG_INFINITY,
+            warmth: f64::NAN,
+            tint: 99.0,
+            gamma: -1.0,
+            contrast: f64::NAN,
+            black_lift: 10.0,
+            shadows: f64::INFINITY,
+        };
+        let m = build_matrix(&bad, Primaries::SRGB);
+        for row in m {
+            for c in row {
+                assert!(c.is_finite(), "matrix entry not finite: {c}");
+            }
+        }
+        for v in build_lut_buffer(&bad) {
+            assert!(v.is_finite(), "LUT entry not finite: {v}");
         }
     }
 }

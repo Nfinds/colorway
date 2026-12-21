@@ -193,6 +193,21 @@ impl Backend for RealBackend {
             .iter()
             .map(|d| {
                 let color = d.read_color();
+                let (mode_ok, mode, bits, hdr_on, acm_on) = match color {
+                    crate::display::DisplayColorMode::Unreadable => {
+                        (false, "Unknown", 0, false, false)
+                    }
+                    crate::display::DisplayColorMode::Sdr { wcg_on, bits, .. } => (
+                        true,
+                        if wcg_on { "ACM/WCG" } else { "SDR" },
+                        bits,
+                        false,
+                        wcg_on,
+                    ),
+                    crate::display::DisplayColorMode::Hdr { wcg_on, bits, .. } => {
+                        (true, "HDR", bits, true, wcg_on)
+                    }
+                };
                 let (brightness, contrast) = match d.open_ddc() {
                     Some(session) => (session.read_vcp(0x10), session.read_vcp(0x12)),
                     None => (None, None),
@@ -203,11 +218,11 @@ impl Backend for RealBackend {
                     name: d.label().to_string(),
                     gdi_name: d.gdi_name.clone(),
                     target_id: d.target_id,
-                    mode_ok: color.ok,
-                    mode: color.mode,
-                    bits: color.bits,
-                    hdr_on: color.hdr_on,
-                    acm_on: color.wcg_on,
+                    mode_ok,
+                    mode,
+                    bits,
+                    hdr_on,
+                    acm_on,
                     gpu: Engine::describe_gpu_color(d, &cfg),
                     app_profile: d.read_app_profile().unwrap_or_else(|| "-".into()),
                     brightness,
@@ -235,7 +250,7 @@ impl Backend for RealBackend {
         let Some(d) = self.display(id) else {
             return LabStatus::note("The display was disconnected.");
         };
-        if d.read_color().hdr_on {
+        if d.read_color().is_hdr_or_unknown() {
             return LabStatus::note(model::hdr_message(d.label()));
         }
         let creator = d

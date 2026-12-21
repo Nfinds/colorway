@@ -3,7 +3,8 @@
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
 
-use crate::display::monitor_bounds;
+use super::theme;
+use crate::display::monitor_logical_bounds;
 
 const CHECKER: &[(&str, [u8; 3])] = &[
     ("Dark skin", [115, 82, 68]),
@@ -37,12 +38,16 @@ pub fn run_test_pattern(gdi_name: &str) -> Result<(), String> {
         .with_title("Test pattern – Colorway")
         .with_decorations(false)
         .with_always_on_top();
-    if let Some((x, y, w, h)) = monitor_bounds(gdi_name) {
+    if let Some((x, y, w, h)) = monitor_logical_bounds(gdi_name) {
         vb = vb
-            .with_position(Pos2::new(x as f32, y as f32))
-            .with_inner_size(Vec2::new(w as f32, h as f32));
+            .with_position(Pos2::new(x, y))
+            .with_inner_size(Vec2::new(w, h));
     } else {
         vb = vb.with_fullscreen(true);
+    }
+    let icon = include_bytes!("../../assets/icon-256.png");
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(icon) {
+        vb = vb.with_icon(icon);
     }
 
     let options = eframe::NativeOptions {
@@ -53,7 +58,10 @@ pub fn run_test_pattern(gdi_name: &str) -> Result<(), String> {
     eframe::run_native(
         "Test pattern",
         options,
-        Box::new(|_cc| Ok(Box::new(TestPatternApp))),
+        Box::new(|cc| {
+            theme::install(&cc.egui_ctx, None);
+            Ok(Box::new(TestPatternApp))
+        }),
     )
     .map_err(|e| e.to_string())
 }
@@ -154,12 +162,21 @@ impl eframe::App for TestPatternApp {
                     p.rect_filled(rw, 0.0, Color32::from_rgb(v, v, v));
                 }
 
+                let footer_h = 30.0;
+                p.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(rect.left(), rect.bottom() - footer_h),
+                        Pos2::new(rect.right(), rect.bottom()),
+                    ),
+                    0.0,
+                    Color32::from_black_alpha(190),
+                );
                 p.text(
-                    Pos2::new(rect.left() + 12.0, rect.bottom() - 24.0),
+                    Pos2::new(rect.left() + 12.0, rect.bottom() - 8.0),
                     Align2::LEFT_BOTTOM,
                     "Black steps 0–20 (can you tell them all apart?)        White steps 235–255        Esc or click to close",
-                    FontId::proportional(14.0),
-                    Color32::GRAY,
+                    FontId::proportional(13.0),
+                    Color32::from_rgb(235, 235, 240),
                 );
             });
     }

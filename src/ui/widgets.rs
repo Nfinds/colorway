@@ -550,9 +550,16 @@ pub fn slider_row(
             theme::number().resolve(ui.style()),
             t.muted,
         );
+        let reset = number
+            .on_hover_text("Double-click to reset")
+            .double_clicked()
+            || (response.has_focus()
+                && ui.input(|i| {
+                    i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete)
+                }));
         SliderRow {
             changed,
-            reset: number.double_clicked(),
+            reset,
             response,
         }
     })

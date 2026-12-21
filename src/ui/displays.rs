@@ -230,7 +230,7 @@ impl App {
             }
             // Written after a short pause, so dragging does not flood the monitor.
             let due = Instant::now() + Duration::from_millis(150);
-            self.brightness = Some((m.id.clone(), percent, due));
+            self.brightness.insert(m.id.clone(), (percent, due));
         }
     }
 
@@ -301,7 +301,7 @@ impl App {
                 .icon(icon::PALETTE)
                 .show(ui)
                 .clicked();
-            pattern = Btn::new("Test pattern")
+            pattern = Btn::new("Open test pattern")
                 .quiet()
                 .icon(icon::EXPAND)
                 .show(ui)

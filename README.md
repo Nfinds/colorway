@@ -1,16 +1,14 @@
 <p align="center">
-  <img src="assets/readme/hero.png" alt="Colorway: the profile rail with two displays, light and dark" width="100%">
-</p>
-
-<h1 align="center">Colorway</h1>
-
-<p align="center">
-  <b>The right picture for every app, switched automatically.</b><br>
-  HDR, GPU color, ICC profiles and monitor settings in one profile, for Windows 11.
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/hero-light.png">
+    <img src="assets/readme/hero-dark.png" alt="Colorway: the right picture for every app. Displays view with profiles, brightness, HDR/ACM, ICC and GPU color." width="100%">
+  </picture>
 </p>
 
 <p align="center">
   <a href="https://github.com/Nfinds/colorway/actions/workflows/ci.yml"><img src="https://github.com/Nfinds/colorway/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/Windows-11-0B0B0C" alt="Windows 11">
+  <img src="https://img.shields.io/badge/portable-4.2_MB_%C2%B7_0_telemetry-10936B" alt="4.2 MB portable exe, zero telemetry">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B0B0C" alt="MIT license"></a>
 </p>
 
@@ -32,12 +30,20 @@ Desktop work wants sRGB, a game wants the full gamut, a film wants HDR. On Windo
 
 <table>
   <tr>
-    <td><img src="assets/readme/color-lab.png" alt="Color Lab with GPU color presets"></td>
-    <td><img src="assets/readme/automation.png" alt="Automation rules in the light theme"></td>
+    <td><img src="docs/img/color-lab.png" alt="Color Lab with GPU color presets"></td>
+    <td><img src="docs/img/automation.png" alt="Automation rules in the light theme"></td>
   </tr>
   <tr>
     <td align="center">Color Lab</td>
     <td align="center">Automation</td>
+  </tr>
+  <tr>
+    <td><img src="docs/img/system.png" alt="System view with Learn Scan and MCP"></td>
+    <td><img src="docs/img/palette.png" alt="Keyboard-first command palette"></td>
+  </tr>
+  <tr>
+    <td align="center">System &amp; MCP</td>
+    <td align="center">Command Palette (Ctrl+K)</td>
   </tr>
 </table>
 
@@ -55,7 +61,7 @@ Parts that a PC cannot do are skipped and shown as such; the rest keeps working.
 
 ## Install
 
-There is no prebuilt download yet. Build it with [Rust](https://rustup.rs) (stable, MSVC toolchain):
+Download `Colorway.exe` from [GitHub Releases](https://github.com/Nfinds/colorway/releases/latest) once a release tag is published — or build locally with [Rust](https://rustup.rs) (stable, MSVC toolchain, 1.88+):
 
 ```powershell
 git clone https://github.com/Nfinds/colorway.git
@@ -63,10 +69,13 @@ cd colorway
 cargo build --release
 ```
 
-Copy `target\release\Colorway.exe` into a folder of its own, for example `%LOCALAPPDATA%\Colorway`, and start it. Colorway keeps `config.json`, `state.json` and `log.txt` next to the executable, so the folder must be writable. *Start with Windows* (tray menu → *Settings and files*, or the **System** view) adds it to the sign-in apps.
+> [!NOTE]
+> **SmartScreen (unsigned build):** Release builds are intentionally unsigned to keep the project free and reproducible. Windows SmartScreen may warn on first launch — click **More info**, then **Run anyway**. Verify integrity against the published `SHA256SUMS.txt` (`Get-FileHash Colorway.exe -Algorithm SHA256`).
+
+Copy `Colorway.exe` into a folder of its own, for example `%LOCALAPPDATA%\Colorway`, and start it. Colorway keeps `config.json`, `state.json` and `log.txt` next to the executable, so the folder must be writable. *Start with Windows* (tray menu → *Settings and files*, or the **System** view) adds it to the sign-in apps.
 
 > [!CAUTION]
-> Colorway changes real display settings: HDR, GPU color tables and values inside your monitor. Everything it sets can be changed back, but try a new profile while you can see the screen. `Colorway.exe --status` changes no display setting.
+> Colorway changes real display settings: HDR, GPU color tables and values inside your monitor. Everything it sets can be changed back, but try a new profile while you can see the screen. `Colorway.exe --status` changes no display setting. If a preset ever leaves a display unreadable, run `Colorway.exe --safe-reset` to turn GPU color off and clear the active profile without touching `config.json`.
 
 ## Use
 
@@ -106,6 +115,7 @@ Colorway.exe --open | --lab           Open the window, or open it in Color Lab
 Colorway.exe --status                 Print the state of every display (read only)
 Colorway.exe --verify                 Check the active profile (exit code 0 = matches)
 Colorway.exe --apply "<profile>"      Apply a profile
+Colorway.exe --safe-reset             Turn GPU color off and clear active profile
 Colorway.exe --rule <exe> <path> <t>  Show which rule an app would match
 Colorway.exe --scan <key>             Read all DDC/CI codes (read only)
 Colorway.exe --color-math             Self-test of the color math
@@ -132,4 +142,6 @@ Coming from MonitorProfile, the earlier name: exit it first (tray menu → *Exit
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — see [SECURITY.md](SECURITY.md) for the local trust model and [docs/DESIGN.md](docs/DESIGN.md) for UI and icon guidelines.
+
+<p align="center"><img src="assets/icon.svg" width="36" height="36" alt="Colorway"></p>

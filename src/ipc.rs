@@ -17,9 +17,9 @@ use windows::Win32::Storage::FileSystem::{
     SECURITY_IDENTIFICATION,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, WaitNamedPipeW,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, OpenEventW, OpenProcess, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
@@ -28,6 +28,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::config::log_msg;
+use crate::winutil::{current_user_sd, same_user_as_current, wide_z};
 
 // The pipe, event, mutex and window class keep the old product name so that a
 // Colorway build and an installed older version still find each other.
@@ -62,7 +63,8 @@ const MISSING: i32 = 2; // ERROR_FILE_NOT_FOUND
 /// Connects to the tray. A busy pipe is waited for, and with `wait_for_missing` also one
 /// that is not there yet.
 fn open_pipe(pipe: &str, wait_for_missing: bool) -> std::io::Result<File> {
-    let name = wide(pipe);
+    use std::os::windows::io::AsRawHandle;
+    let name = wide_z(pipe);
     let mut attempt = 0;
     loop {
         let opened = OpenOptions::new()
@@ -72,7 +74,21 @@ fn open_pipe(pipe: &str, wait_for_missing: bool) -> std::io::Result<File> {
             .security_qos_flags(SECURITY_IDENTIFICATION.0)
             .open(pipe);
         let error = match opened {
-            Ok(f) => return Ok(f),
+            Ok(f) => {
+                // Reject pipe-squatting servers belonging to another Windows account.
+                let mut server_pid = 0u32;
+                let ok = unsafe {
+                    GetNamedPipeServerProcessId(HANDLE(f.as_raw_handle()), &mut server_pid)
+                }
+                .is_ok();
+                if !ok || !same_user_as_current(server_pid) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "pipe server user could not be verified",
+                    ));
+                }
+                return Ok(f);
+            }
             Err(e) => e,
         };
         attempt += 1;
@@ -88,16 +104,20 @@ fn open_pipe(pipe: &str, wait_for_missing: bool) -> std::io::Result<File> {
     }
 }
 
+const MAX_COMMAND_BYTES: usize = 64 * 1024;
+
 /// Sends a single-line command to the running Tray daemon via Named Pipe.
 pub fn send_command(cmd: &str) -> Result<String, String> {
     send_at(PIPE_NAME, cmd)
 }
 
 fn send_at(pipe: &str, cmd: &str) -> Result<String, String> {
+    let line = format!("{cmd}\n");
+    if line.len() > MAX_COMMAND_BYTES {
+        return Err("The request is too long.".into());
+    }
     let mut f = open_pipe(pipe, false).map_err(|e| format!("IPC not reachable: {e}"))?;
-    // In one write: the server reads once.
-    f.write_all(format!("{cmd}\n").as_bytes())
-        .map_err(|e| e.to_string())?;
+    f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
     let mut resp = String::new();
     let _ = f.read_to_string(&mut resp);
     Ok(resp)
@@ -159,16 +179,24 @@ where
 {
     let handler = Arc::new(handler);
 
-    // 1. Legacy Named Event listener (for `Farblabor.lnk` / `--lab`)
+    // 1. Legacy Named Event listener (for `Farblabor.lnk` / `--lab`), protected with current-user DACL.
     {
         let stop = Arc::clone(&stop);
         let handler = Arc::clone(&handler);
         thread::Builder::new()
             .name("ipc-openlab-event".into())
             .spawn(move || {
-                let name: Vec<u16> = OPEN_LAB_EVENT.encode_utf16().chain(Some(0)).collect();
+                let Some(sd) = current_user_sd() else {
+                    log_msg(
+                        "IPC event disabled: could not create current-user security descriptor",
+                    );
+                    return;
+                };
+                let sa = sd.as_security_attributes();
+                let name = wide_z(OPEN_LAB_EVENT);
                 unsafe {
-                    let Ok(ev) = CreateEventW(None, false, false, PCWSTR(name.as_ptr())) else {
+                    let Ok(ev) = CreateEventW(Some(&sa), false, false, PCWSTR(name.as_ptr()))
+                    else {
                         return;
                     };
                     while !stop.load(Ordering::Relaxed) {
@@ -206,6 +234,13 @@ impl Drop for Owned {
 /// A new instance of the pipe, for clients on this computer. With `first` it fails if the
 /// name is already offered by anyone.
 fn create_pipe(name: &[u16], first: bool) -> windows::core::Result<Owned> {
+    let Some(sd) = current_user_sd() else {
+        log_msg("IPC pipe refused: could not build current-user DACL");
+        return Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_ACCESSDENIED,
+        ));
+    };
+    let sa = sd.as_security_attributes();
     let mut open = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first {
         open |= FILE_FLAG_FIRST_PIPE_INSTANCE;
@@ -219,7 +254,7 @@ fn create_pipe(name: &[u16], first: bool) -> windows::core::Result<Owned> {
             4096,
             4096,
             0,
-            None,
+            Some(&sa),
         )
     };
     if h == INVALID_HANDLE_VALUE {
@@ -248,7 +283,13 @@ fn claim_pipe(name: &[u16], stop: &AtomicBool) -> Option<Owned> {
             }
             Err(_) => {}
         }
-        thread::sleep(wait);
+        // Sleep in short slices so shutdown interrupts promptly.
+        let mut slept = Duration::ZERO;
+        while slept < wait && !stop.load(Ordering::Relaxed) {
+            let step = (wait - slept).min(Duration::from_millis(200));
+            thread::sleep(step);
+            slept += step;
+        }
         wait = (wait * 2).min(Duration::from_secs(30));
     }
     None
@@ -313,15 +354,31 @@ fn serve_pipe(
             continue;
         }
 
-        let mut buf = [0u8; 2048];
-        let mut read = overlapped();
-        let started = unsafe { ReadFile(pipe.0, Some(&mut buf), None, Some(&mut read)) };
-        let Some(length) = finish(&pipe, &read, started, limit).filter(|&n| n > 0) else {
+        let mut acc = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let mut ok_read = false;
+        while acc.len() < MAX_COMMAND_BYTES {
+            let mut read = overlapped();
+            let started = unsafe { ReadFile(pipe.0, Some(&mut chunk), None, Some(&mut read)) };
+            let Some(length) = finish(&pipe, &read, started, limit) else {
+                break;
+            };
+            if length == 0 {
+                break;
+            }
+            let slice = &chunk[..length as usize];
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                acc.extend_from_slice(&slice[..nl]);
+                ok_read = true;
+                break;
+            }
+            acc.extend_from_slice(slice);
+            ok_read = true;
+        }
+        if !ok_read || acc.is_empty() || acc.len() >= MAX_COMMAND_BYTES {
             continue;
-        };
-        let request = String::from_utf8_lossy(&buf[..length as usize])
-            .trim()
-            .to_string();
+        }
+        let request = String::from_utf8_lossy(&acc).trim().to_string();
         let mut client = 0u32;
         if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut client) }.is_err() {
             client = 0;
@@ -352,10 +409,22 @@ impl LabSessions {
     }
 
     /// True for a process not seen before: watch it with `on_process_exit`.
+    /// Rejects `pid == 0` so an unidentified client can never freeze automation forever.
     pub fn start(&self, pid: u32, paused: &AtomicBool) -> bool {
+        if pid == 0 {
+            return false;
+        }
         let mut open = self.lock();
         paused.store(true, Ordering::SeqCst);
         open.insert(pid, true).is_none()
+    }
+
+    /// Rolls back a `start()` when `on_process_exit` could not attach to `pid`.
+    pub fn rollback(&self, pid: u32, paused: &AtomicBool) {
+        let mut open = self.lock();
+        open.remove(&pid);
+        let any = open.values().any(|&o| o);
+        paused.store(any, Ordering::SeqCst);
     }
 
     /// True if no Color Lab is open any more.
@@ -383,21 +452,28 @@ impl LabSessions {
 
 /// Runs `on_exit` on its own thread once the process has ended. False if it cannot be watched.
 pub fn on_process_exit(pid: u32, on_exit: impl FnOnce() + Send + 'static) -> bool {
+    if pid == 0 {
+        return false;
+    }
     let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
         return false;
     };
     let raw = handle.0 as isize;
-    thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("ipc-process-exit".into())
         .spawn(move || {
-            let handle = HANDLE(raw as *mut _);
-            let ended = unsafe { WaitForSingleObject(handle, INFINITE) } == WAIT_OBJECT_0;
-            let _ = unsafe { CloseHandle(handle) };
+            let owned = Owned(HANDLE(raw as *mut _));
+            let ended = unsafe { WaitForSingleObject(owned.0, INFINITE) } == WAIT_OBJECT_0;
+            drop(owned);
             if ended {
                 on_exit();
             }
-        })
-        .is_ok()
+        });
+    if spawned.is_err() {
+        let _ = unsafe { CloseHandle(handle) };
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -597,5 +673,16 @@ mod tests {
         child.kill().unwrap();
         assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
         let _ = child.wait();
+    }
+
+    #[test]
+    fn pid_zero_is_rejected_and_rollback_clears_pause() {
+        let (labs, paused) = (LabSessions::default(), AtomicBool::new(false));
+        assert!(!labs.start(0, &paused));
+        assert!(!paused.load(Ordering::SeqCst));
+        assert!(labs.start(42, &paused));
+        assert!(paused.load(Ordering::SeqCst));
+        labs.rollback(42, &paused);
+        assert!(!paused.load(Ordering::SeqCst));
     }
 }

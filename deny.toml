@@ -1,0 +1,27 @@
+# cargo-deny configuration — strict permissive-only license policy for Colorway.
+# Run with: cargo deny --locked check licenses advisories
+
+[graph]
+targets = [{ triple = "x86_64-pc-windows-msvc" }]
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unlicense",
+    "BSL-1.0",
+    "Unicode-3.0",
+]
+
+[advisories]
+unmaintained = "workspace"
+ignore = [
+    # chrono 0.4.x is flagged unmaintained (no security CVE); planned migration to `time` in v1.5.0.
+    "RUSTSEC-2026-0543",
+]

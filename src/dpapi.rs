@@ -35,18 +35,29 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
         return Err("invalid base64 length".into());
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.as_chunks::<4>().0 {
+    let chunks = bytes.as_chunks::<4>().0;
+    for (ci, chunk) in chunks.iter().enumerate() {
         let mut vals = [0u32; 4];
         let mut pad = 0usize;
+        let mut saw_pad = false;
         for (idx, &b) in chunk.iter().enumerate() {
             if b == b'=' {
+                if idx < 2 || ci + 1 != chunks.len() {
+                    return Err("invalid base64 padding".into());
+                }
+                saw_pad = true;
                 pad += 1;
                 vals[idx] = 0;
+            } else if saw_pad {
+                return Err("invalid base64 padding".into());
             } else if let Some(v) = b64_val(b) {
                 vals[idx] = v as u32;
             } else {
                 return Err("invalid base64 character".into());
             }
+        }
+        if pad > 2 {
+            return Err("invalid base64 padding".into());
         }
         let triple = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
         out.push(((triple >> 16) & 0xFF) as u8);
@@ -93,6 +104,9 @@ pub fn protect(text: &str) -> Result<String, String> {
             &mut output,
         )
         .map_err(|e| format!("DPAPI protect failed: {e}"))?;
+        if output.pbData.is_null() {
+            return Err("DPAPI returned null buffer".into());
+        }
         let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
         let encoded = base64_encode(slice);
         let _ = LocalFree(HLOCAL(output.pbData as _));
@@ -119,6 +133,9 @@ pub fn unprotect(b64: &str) -> Option<String> {
             &mut output,
         )
         .ok()?;
+        if output.pbData.is_null() {
+            return None;
+        }
         let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
         let res = String::from_utf8(slice.to_vec()).ok();
         let _ = LocalFree(HLOCAL(output.pbData as _));
@@ -150,5 +167,12 @@ mod tests {
         let secret = "test-jellyfin-token-abc123";
         let blob = protect(secret).unwrap();
         assert_eq!(unprotect(&blob).as_deref(), Some(secret));
+    }
+
+    #[test]
+    fn base64_rejects_invalid_padding() {
+        for bad in ["AB=C", "====", "=AAA", "AA=A", "AA==AAAA", "A==="] {
+            assert!(base64_decode(bad).is_err(), "should reject {bad}");
+        }
     }
 }

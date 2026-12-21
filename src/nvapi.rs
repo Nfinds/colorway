@@ -2,10 +2,13 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::OnceLock;
 
-use windows::core::{PCSTR, PCWSTR};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::core::PCSTR;
+use windows::Win32::System::LibraryLoader::GetProcAddress;
 
 use crate::color_math::{build_lut_buffer, ColorAdjust, Mat3, LUT_SIZE};
+use crate::winutil::load_system_dll;
+
+const _: () = assert!(std::mem::size_of::<*const c_void>() == 8);
 
 // Undocumented NVAPI interface IDs (same layout as novideo_srgb / NVIDIA display CSC)
 const ID_INITIALIZE: u32 = 0x0150E828;
@@ -105,8 +108,7 @@ static NVAPI: OnceLock<Option<NvApi>> = OnceLock::new();
 fn api() -> Option<&'static NvApi> {
     NVAPI
         .get_or_init(|| unsafe {
-            let dll: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-            let module = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+            let module = load_system_dll("nvapi64.dll")?;
             let qi_ptr = GetProcAddress(module, PCSTR(c"nvapi_QueryInterface".as_ptr().cast()))?;
             let qi: QueryInterfaceFn = std::mem::transmute(qi_ptr);
 
@@ -150,8 +152,11 @@ pub fn error_text(status: i32) -> String {
             let mut buf = [0i8; 64];
             unsafe {
                 if f(status, buf.as_mut_ptr()) == 0 {
-                    if let Ok(s) = CStr::from_ptr(buf.as_ptr()).to_str() {
-                        return format!("{status} ({s})");
+                    let bytes: Vec<u8> = buf.iter().map(|&b| b as u8).collect();
+                    if let Ok(cstr) = CStr::from_bytes_until_nul(&bytes) {
+                        if let Ok(s) = cstr.to_str() {
+                            return format!("{status} ({s})");
+                        }
                     }
                 }
             }
@@ -246,12 +251,8 @@ pub fn apply(
     lut: Option<&ColorAdjust>,
 ) -> Result<(), (i32, String)> {
     let a = api().ok_or((-1, "NVAPI not available".to_string()))?;
-    let use_lut = lut.map(|x| x.needs_lut()).unwrap_or(false);
-    let lut_buf = if use_lut {
-        Some(build_lut_buffer(lut.unwrap()))
-    } else {
-        None
-    };
+    let lut_buf = lut.filter(|x| x.needs_lut()).map(build_lut_buffer);
+    let use_lut = lut_buf.is_some();
 
     let build_struct = || {
         let mut c = Csc::new(if use_lut { CSC_V2 } else { CSC_V1 });

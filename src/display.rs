@@ -1,7 +1,5 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::os::raw::c_void;
-use std::os::windows::ffi::OsStringExt;
 use std::sync::OnceLock;
 
 use windows::core::{PCSTR, PCWSTR};
@@ -17,20 +15,24 @@ use windows::Win32::Graphics::Gdi::{
     CreateDCW, DeleteDC, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW,
     DISPLAY_DEVICEW, HDC, HMONITOR, MONITORINFOEXW,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
     KEY_READ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::ColorSystem::GetICMProfileW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use crate::color_math::Primaries;
 use crate::config::{AppConfig, MonitorDef};
 use crate::modesig::match_signature;
+pub use crate::winutil::utf16_z;
+use crate::winutil::{load_system_dll, reg_read_string, utf16_ptr_bounded, wide_z};
 
-// DisplayConfig device info types (Windows 11 24H2+ wingdi.h)
+// DisplayConfig device info types (wingdi.h)
 const DI_GET_SOURCE_NAME: i32 = 1;
 const DI_GET_TARGET_NAME: i32 = 2;
+const DI_GET_ADVANCED_COLOR_INFO: i32 = 9;
 const DI_SET_ADVANCED_COLOR_STATE: i32 = 10;
 const DI_GET_ADVANCED_COLOR_INFO_2: i32 = 15;
 const DI_SET_HDR_STATE: i32 = 16;
@@ -66,6 +68,14 @@ struct SourceName {
 }
 
 #[repr(C)]
+struct AdvColorInfo {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+    color_encoding: i32,
+    bits_per_color_channel: u32,
+}
+
+#[repr(C)]
 struct AdvColorInfo2 {
     header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
     value: u32,
@@ -80,31 +90,117 @@ struct SetFlag {
     value: u32,
 }
 
-#[derive(Debug, Clone)]
-pub struct ColorState {
-    pub ok: bool,
-    pub mode: &'static str,
-    pub hdr_supported: bool,
-    pub hdr_on: bool,
-    #[allow(dead_code)]
-    pub wcg_supported: bool,
-    pub wcg_on: bool,
-    pub bits: u32,
+/// Compiler-enforced display color state. `Unreadable` must never be treated as SDR, so GPU
+/// color matrices/LUTs are never written blindly into an active HDR or switching pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayColorMode {
+    Unreadable,
+    Sdr {
+        hdr_supported: bool,
+        wcg_supported: bool,
+        wcg_on: bool,
+        bits: u32,
+    },
+    Hdr {
+        wcg_supported: bool,
+        wcg_on: bool,
+        bits: u32,
+    },
 }
 
-impl std::fmt::Display for ColorState {
+impl DisplayColorMode {
+    pub fn is_readable(self) -> bool {
+        !matches!(self, Self::Unreadable)
+    }
+
+    pub fn is_hdr(self) -> bool {
+        matches!(self, Self::Hdr { .. })
+    }
+
+    pub fn is_hdr_or_unknown(self) -> bool {
+        matches!(self, Self::Hdr { .. } | Self::Unreadable)
+    }
+
+    pub fn is_wcg_on(self) -> bool {
+        match self {
+            Self::Sdr { wcg_on, .. } | Self::Hdr { wcg_on, .. } => wcg_on,
+            Self::Unreadable => false,
+        }
+    }
+
+    pub fn hdr_supported(self) -> bool {
+        match self {
+            Self::Sdr { hdr_supported, .. } => hdr_supported,
+            Self::Hdr { .. } => true,
+            Self::Unreadable => false,
+        }
+    }
+}
+
+impl std::fmt::Display for DisplayColorMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.ok {
-            write!(
+        match *self {
+            Self::Unreadable => write!(f, "Unknown (driver/mode switch)"),
+            Self::Sdr { wcg_on, bits, .. } => {
+                let mode = if wcg_on { "ACM/WCG" } else { "SDR" };
+                write!(
+                    f,
+                    "{mode} (HDR off, ACM {}, {bits} bit)",
+                    if wcg_on { "on" } else { "off" }
+                )
+            }
+            Self::Hdr { wcg_on, bits, .. } => write!(
                 f,
-                "{} (HDR {}, ACM {}, {} bit)",
-                self.mode,
-                if self.hdr_on { "on" } else { "off" },
-                if self.wcg_on { "on" } else { "off" },
-                self.bits
-            )
-        } else {
-            write!(f, "color mode not readable")
+                "HDR (HDR on, ACM {}, {bits} bit)",
+                if wcg_on { "on" } else { "off" }
+            ),
+        }
+    }
+}
+
+fn decode_adv_color_v2(value: u32, active_color_mode: i32, bits: u32) -> DisplayColorMode {
+    let hdr_supported = (value & 0x10) != 0;
+    let hdr_on = (value & 0x20) != 0 || active_color_mode == 2;
+    let wcg_supported = (value & 0x40) != 0;
+    let wcg_on = (value & 0x80) != 0 || active_color_mode == 1;
+    if hdr_on {
+        DisplayColorMode::Hdr {
+            wcg_supported,
+            wcg_on,
+            bits,
+        }
+    } else if active_color_mode == 0 || active_color_mode == 1 {
+        DisplayColorMode::Sdr {
+            hdr_supported,
+            wcg_supported,
+            wcg_on,
+            bits,
+        }
+    } else {
+        DisplayColorMode::Unreadable
+    }
+}
+
+/// Pre-24H2 `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` (Type 9) fallback.
+/// Microsoft Learn bitfields: bit0=advancedColorSupported, bit1=advancedColorEnabled,
+/// bit2=wideColorEnforced, bit3=advancedColorForceDisabled.
+fn decode_adv_color_v1(value: u32, bits: u32) -> DisplayColorMode {
+    let supported = (value & 0x01) != 0;
+    let enabled = (value & 0x02) != 0;
+    let wide_enforced = (value & 0x04) != 0;
+    let force_disabled = (value & 0x08) != 0;
+    if supported && !force_disabled && enabled && !wide_enforced {
+        DisplayColorMode::Hdr {
+            wcg_supported: false,
+            wcg_on: false,
+            bits,
+        }
+    } else {
+        DisplayColorMode::Sdr {
+            hdr_supported: supported && !force_disabled,
+            wcg_supported: wide_enforced,
+            wcg_on: wide_enforced,
+            bits,
         }
     }
 }
@@ -248,29 +344,34 @@ impl Display {
         defs
     }
 
-    pub fn read_color(&self) -> ColorState {
+    pub fn read_color(&self) -> DisplayColorMode {
         unsafe {
-            let mut a: AdvColorInfo2 = std::mem::zeroed();
-            a.header = header(
+            let mut a2: AdvColorInfo2 = std::mem::zeroed();
+            a2.header = header(
                 DI_GET_ADVANCED_COLOR_INFO_2,
                 std::mem::size_of::<AdvColorInfo2>(),
                 self.adapter,
                 self.target_id,
             );
-            let rc = DisplayConfigGetDeviceInfo(&mut a.header);
-            ColorState {
-                ok: rc == 0,
-                mode: match a.active_color_mode {
-                    0 => "SDR",
-                    1 => "ACM/WCG",
-                    2 => "HDR",
-                    _ => "?",
-                },
-                hdr_supported: (a.value & 0x10) != 0,
-                hdr_on: (a.value & 0x20) != 0,
-                wcg_supported: (a.value & 0x40) != 0,
-                wcg_on: (a.value & 0x80) != 0,
-                bits: a.bits_per_color_channel,
+            if DisplayConfigGetDeviceInfo(&mut a2.header) == 0 {
+                return decode_adv_color_v2(
+                    a2.value,
+                    a2.active_color_mode,
+                    a2.bits_per_color_channel,
+                );
+            }
+            // Fallback for Windows 11 23H2 / older builds without Type 15.
+            let mut a1: AdvColorInfo = std::mem::zeroed();
+            a1.header = header(
+                DI_GET_ADVANCED_COLOR_INFO,
+                std::mem::size_of::<AdvColorInfo>(),
+                self.adapter,
+                self.target_id,
+            );
+            if DisplayConfigGetDeviceInfo(&mut a1.header) == 0 {
+                decode_adv_color_v1(a1.value, a1.bits_per_color_channel)
+            } else {
+                DisplayColorMode::Unreadable
             }
         }
     }
@@ -323,7 +424,7 @@ impl Display {
                 &mut ptr,
             );
             if hr == 0 && !ptr.is_null() {
-                let s = utf16_ptr(ptr);
+                let s = utf16_ptr_bounded(ptr, 1024);
                 // Microsoft docs: ColorProfileGetDisplayDefault allocates via LocalAlloc -> LocalFree
                 let _ = LocalFree(HLOCAL(ptr as *mut c_void));
                 Some(s)
@@ -334,16 +435,21 @@ impl Display {
     }
 
     pub fn read_app_profile(&self) -> Option<String> {
-        let dev: Vec<u16> = self.gdi_name.encode_utf16().chain(Some(0)).collect();
+        let dev = wide_z(&self.gdi_name);
         unsafe {
             let dc = CreateDCW(PCWSTR::null(), PCWSTR(dev.as_ptr()), PCWSTR::null(), None);
             if dc.is_invalid() {
                 return None;
             }
             let mut size = 260u32;
-            let mut buf = vec![0u16; 260];
-            let ok =
+            let mut buf = vec![0u16; size as usize];
+            let mut ok =
                 GetICMProfileW(dc, &mut size, windows::core::PWSTR(buf.as_mut_ptr())).as_bool();
+            if !ok && size > buf.len() as u32 && size <= 32_768 {
+                buf.resize(size as usize, 0);
+                ok =
+                    GetICMProfileW(dc, &mut size, windows::core::PWSTR(buf.as_mut_ptr())).as_bool();
+            }
             let _ = DeleteDC(dc);
             if ok {
                 let full = utf16_z(&buf);
@@ -548,17 +654,31 @@ pub fn find_hmonitor(gdi_name: &str) -> Option<HMONITOR> {
     ctx.found
 }
 
-pub fn monitor_bounds(gdi_name: &str) -> Option<(i32, i32, i32, i32)> {
+/// Returns `(x, y, width, height)` in logical points scaled for the monitor's effective DPI.
+pub fn monitor_logical_bounds(gdi_name: &str) -> Option<(f32, f32, f32, f32)> {
     let hmon = find_hmonitor(gdi_name)?;
     unsafe {
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _).as_bool() {
-            let r = mi.monitorInfo.rcMonitor;
-            Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
-        } else {
-            None
+        if !GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _).as_bool() {
+            return None;
         }
+        let r = mi.monitorInfo.rcMonitor;
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let scale = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x >= 48
+        {
+            dpi_x as f32 / 96.0
+        } else {
+            1.0
+        };
+        Some((
+            r.left as f32 / scale,
+            r.top as f32 / scale,
+            (r.right - r.left) as f32 / scale,
+            (r.bottom - r.top) as f32 / scale,
+        ))
     }
 }
 
@@ -604,8 +724,7 @@ static MSCMS: OnceLock<Option<MscmsApi>> = OnceLock::new();
 fn mscms() -> Option<&'static MscmsApi> {
     MSCMS
         .get_or_init(|| unsafe {
-            let dll: Vec<u16> = "mscms.dll\0".encode_utf16().collect();
-            let m = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+            let m = load_system_dll("mscms.dll")?;
             macro_rules! proc {
                 ($name:literal, $ty:ty) => {{
                     let p = GetProcAddress(m, PCSTR($name.as_ptr()))?;
@@ -794,54 +913,22 @@ pub fn nvidia_driver_version() -> Option<String> {
     }
 }
 
-fn reg_read_string(hkey: HKEY, name: &str) -> Option<String> {
-    let name_w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        let mut kind = REG_VALUE_TYPE(0);
-        let mut len = 0u32;
-        if RegQueryValueExW(
-            hkey,
-            PCWSTR(name_w.as_ptr()),
-            None,
-            Some(&mut kind),
-            None,
-            Some(&mut len),
-        )
-        .is_err()
-        {
-            return None;
-        }
-        if len < 2 {
-            return None;
-        }
-        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
-        if RegQueryValueExW(
-            hkey,
-            PCWSTR(name_w.as_ptr()),
-            None,
-            Some(&mut kind),
-            Some(buf.as_mut_ptr() as *mut u8),
-            Some(&mut len),
-        )
-        .is_err()
-        {
-            return None;
-        }
-        Some(utf16_z(&buf))
-    }
-}
+#[cfg(test)]
+mod color_mode_tests {
+    use super::*;
 
-pub fn utf16_z(slice: &[u16]) -> String {
-    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-    OsString::from_wide(&slice[..len])
-        .to_string_lossy()
-        .into_owned()
-}
-
-unsafe fn utf16_ptr(ptr: *const u16) -> String {
-    let mut len = 0usize;
-    while *ptr.add(len) != 0 {
-        len += 1;
+    #[test]
+    fn type_9_fallback_checks_supported_and_force_disabled() {
+        // supported=1, enabled=1, wide_enforced=0, force_disabled=0 -> HDR
+        assert!(decode_adv_color_v1(0b0011, 10).is_hdr());
+        // supported=1, enabled=1, wide_enforced=1 -> WCG/SDR, NOT HDR
+        assert!(!decode_adv_color_v1(0b0111, 8).is_hdr());
+        assert!(decode_adv_color_v1(0b0111, 8).is_wcg_on());
+        // force_disabled=1 -> NOT HDR even if enabled bit is set
+        assert!(!decode_adv_color_v1(0b1011, 8).is_hdr());
+        // supported=0 -> NOT HDR
+        assert!(!decode_adv_color_v1(0b0010, 8).is_hdr());
+        // Unreadable must report hdr_or_unknown = true
+        assert!(DisplayColorMode::Unreadable.is_hdr_or_unknown());
     }
-    utf16_z(std::slice::from_raw_parts(ptr, len))
 }

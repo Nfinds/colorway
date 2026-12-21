@@ -1,4 +1,5 @@
 name: CI
+
 on:
   pull_request:
   push:
@@ -8,12 +9,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# Windows-only crate checked from Linux: clippy type-checks the Windows target without linking.
-# Tests and the release build need Windows and run locally (cargo test, cargo build --release).
 jobs:
-  verify:
+  secrets-and-format:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -26,10 +25,28 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Toolchain
-        run: |
-          rustup component add rustfmt clippy
-          rustup target add x86_64-pc-windows-msvc
+        run: rustup component add rustfmt
       - name: Format
         run: cargo fmt --check
-      - name: Lint
-        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+
+  verify-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Release build (links icon.ico and VS_VERSION_INFO)
+        run: cargo build --release --locked
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+      - name: License and advisory check
+        run: cargo deny --locked check licenses advisories

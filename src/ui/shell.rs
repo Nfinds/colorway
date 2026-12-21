@@ -194,18 +194,12 @@ impl App {
         let frame = egui::Frame::none()
             .fill(t.surface_1)
             .inner_margin(egui::Margin::symmetric(8.0, 12.0));
-        egui::SidePanel::left("rail")
+        let side = egui::SidePanel::left("rail")
             .exact_width(RAIL)
             .resizable(false)
             .show_separator_line(false)
             .frame(frame)
             .show(ctx, |ui| {
-                let edge = ui.max_rect().right() + 7.5;
-                ui.painter().vline(
-                    edge,
-                    ui.ctx().screen_rect().y_range(),
-                    Stroke::new(1.0_f32, t.edge),
-                );
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
@@ -283,6 +277,15 @@ impl App {
                     self.go(DashboardTab::Auto);
                 }
             });
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("rail-edge"),
+        ))
+        .vline(
+            side.response.rect.right(),
+            ctx.screen_rect().y_range(),
+            Stroke::new(1.0_f32, t.edge),
+        );
     }
 
     fn profile_picker(&mut self, ui: &mut Ui, width: f32) {
@@ -294,29 +297,33 @@ impl App {
                 self.profile_ring(ui, self.active_name()),
             ),
         };
-        // Room for the ring that is painted over the left end.
-        let selected = format!("      {shown}");
         let profiles = self.cfg.profiles.clone();
         let active = self.active_name().to_string();
         let mut chosen = None;
-        let response = widgets::picker(ui, "profile-picker", selected, width, |ui| {
-            for p in &profiles {
-                let hotkey = p.hotkey.as_deref().unwrap_or_default();
-                let words = if hotkey.is_empty() {
-                    p.name.clone()
-                } else {
-                    format!("{}    {hotkey}", p.name)
-                };
-                let entry = ui
-                    .selectable_label(p.name == active, words)
-                    .on_hover_text(model::profile_lines(&self.cfg, p));
-                if entry.clicked() {
-                    chosen = Some(p.name.clone());
-                }
-            }
-        });
-        let center = egui::pos2(response.rect.left() + 17.0, response.rect.center().y);
-        widgets::paint_ring(ui, center, 14.0, ring);
+        let response = ui
+            .horizontal(|ui| {
+                let (ring_rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 24.0), Sense::hover());
+                widgets::paint_ring(ui, ring_rect.center(), 14.0, ring);
+                ui.add_space(4.0);
+                let picker_w = (width - 20.0).max(80.0);
+                widgets::picker(ui, "profile-picker", shown, picker_w, |ui| {
+                    for p in &profiles {
+                        let hotkey = p.hotkey.as_deref().unwrap_or_default();
+                        let words = if hotkey.is_empty() {
+                            p.name.clone()
+                        } else {
+                            format!("{}    {hotkey}", p.name)
+                        };
+                        let entry = ui
+                            .selectable_label(p.name == active, words)
+                            .on_hover_text(model::profile_lines(&self.cfg, p));
+                        if entry.clicked() {
+                            chosen = Some(p.name.clone());
+                        }
+                    }
+                })
+            })
+            .inner;
         if let Some(p) = &self.active {
             response.on_hover_text(model::profile_lines(&self.cfg, p));
         }

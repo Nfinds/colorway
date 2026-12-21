@@ -1,7 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="16" height="16" role="img" aria-label="Colorway">
-  <title>Colorway (16 and 32 px)</title>
-  <!-- Simplified drawing for 16 and 32 px, snapped to a 16 x 16 grid (1 px = 32 units). -->
-  <circle cx="256" cy="256" r="240.64" fill="#0B0B0C" stroke="#10936B" stroke-width="30.72"/>
-  <path fill="#FFFFFF" fill-rule="evenodd" d="M96 128 H416 V352 H96 Z M128 160 V320 L384 160 Z"/>
-  <path fill="#FFFFFF" d="M224 352 H288 V384 H352 V416 H160 V384 H224 Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-labelledby="t">
+  <title id="t">Colorway (16px Tray Icon)</title>
+  <!-- Dedicated pixel-snapped 16x16 variant: no invisible shadow slab, crisp integer edges, wider emerald band. -->
+  <rect width="16" height="16" rx="3.5" fill="#0B0B0C"/>
+  <!-- Bezel: 12x9 centered horizontally (x=2..14) -->
+  <rect x="2" y="2" width="12" height="9" rx="1" fill="#FFFFFF"/>
+  <!-- Screen: 10x7 dark base -->
+  <rect x="3" y="3" width="10" height="7" fill="#0B0B0C"/>
+  <!-- Bold diagonal emerald band + crisp lit white corner (no blurry sub-pixel curve) -->
+  <polygon points="5,10 9,3 13,3 13,10" fill="#10936B"/>
+  <polygon points="9,10 13,4 13,10" fill="#FFFFFF"/>
+  <!-- Pixel-snapped pedestal: 2px margin bottom -->
+  <rect x="7" y="11" width="2" height="1" fill="#FFFFFF"/>
+  <rect x="5" y="12" width="6" height="2" rx="1" fill="#FFFFFF"/>
 </svg>
