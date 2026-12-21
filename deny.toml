@@ -19,6 +19,14 @@ allow = [
     "Unicode-3.0",
 ]
 
+# Bundled egui default fonts (SIL OFL 1.1 & Ubuntu Font License 1.0).
+[[licenses.exceptions]]
+crate = "epaint_default_fonts"
+allow = [
+    "OFL-1.1",
+    "LicenseRef-UFL-1.0",
+]
+
 [advisories]
 unmaintained = "workspace"
 ignore = [
