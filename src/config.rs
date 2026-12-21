@@ -105,6 +105,24 @@ pub struct MonitorDef {
     pub six_axis: bool,
     #[serde(default)]
     pub mode_signatures: Vec<ModeSignature>,
+    /// Delay between consecutive DDC/CI commands (ms). Default 50 ms protects sensitive scalers.
+    #[serde(default = "default_ddc_delay_ms")]
+    pub ddc_delay_ms: u32,
+    /// Optional brightness range limits (0..=100).
+    #[serde(default)]
+    pub brightness_min: i32,
+    #[serde(default = "default_brightness_max")]
+    pub brightness_max: i32,
+    /// Opt-in gate for DDC/CI Input Source switching (VCP 0x60). Default false.
+    #[serde(default)]
+    pub allow_input_switch: bool,
+}
+
+fn default_ddc_delay_ms() -> u32 {
+    50
+}
+fn default_brightness_max() -> i32 {
+    100
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +361,9 @@ pub struct AppState {
     /// line all load colours, and the matrix read from the driver says nothing of a ramp.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gpu_color: BTreeMap<String, ColorAdjust>,
+    /// Remembered DDC brightness (%) for SDR profiles per monitor key (restored on HDR exit).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_brightness_sdr: BTreeMap<String, i32>,
 }
 
 impl AppState {
@@ -712,7 +733,7 @@ impl AppPaths {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let def = AppConfig::default_with_monitors(discovered_monitors);
-                let _ = self.save_config(&def);
+                let _ = with_file_lock(&self.config(), || self.save_config(&def));
                 return Ok(def);
             }
             Err(e) => {
@@ -747,7 +768,7 @@ impl AppPaths {
             } else {
                 AppConfig::default_with_monitors(discovered_monitors)
             };
-            let _ = self.save_config(&cfg);
+            let _ = with_file_lock(&self.config(), || self.save_config(&cfg));
             cfg
         };
         if cfg.color_presets.is_empty() {
@@ -766,7 +787,7 @@ impl AppPaths {
         }
         cfg.rename_german_defaults();
         cfg.english_names = true;
-        if let Err(e) = self.save_config(&cfg) {
+        if let Err(e) = with_file_lock(&self.config(), || self.save_config(&cfg)) {
             log_msg(&format!("config.json was not updated: {e}"));
         }
         cfg
@@ -907,18 +928,21 @@ impl AppPaths {
         st: &mut AppState,
         change: impl FnOnce(&mut AppState),
     ) -> Result<(), String> {
-        let read = retry(|| fs::read(self.state()));
-        if let Some(current) = read.as_ref().ok().and_then(|b| parse_json(b).ok()) {
-            *st = current;
-        }
-        change(st);
-        match read {
-            // What this process remembers may be older than the file: leave the file alone.
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                Err(format!("read {:?}: {e}", self.state()))
+        let state_path = self.state();
+        with_file_lock(&state_path, || {
+            let read = retry(|| fs::read(&state_path));
+            if let Some(current) = read.as_ref().ok().and_then(|b| parse_json(b).ok()) {
+                *st = current;
             }
-            _ => self.save_state(st),
-        }
+            change(st);
+            match read {
+                // What this process remembers may be older than the file: leave the file alone.
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    Err(format!("read {:?}: {e}", self.state()))
+                }
+                _ => self.save_state(st),
+            }
+        })
     }
 
     pub fn save_state(&self, st: &AppState) -> Result<(), String> {
@@ -983,6 +1007,62 @@ fn retry<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
         }
     }
     op()
+}
+
+/// Acquires an exclusive advisory lock file for cross-process read-modify-write safety.
+/// Uses bounded retries with `LOCKFILE_FAIL_IMMEDIATELY` and fails closed if the lock cannot
+/// be obtained so callers never run read-modify-write unlocked.
+pub fn with_file_lock<T>(path: &Path, op: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows::Win32::System::IO::OVERLAPPED;
+
+    let lock_path = path.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("open lock {lock_path:?}: {e}"))?;
+    let handle = HANDLE(file.as_raw_handle());
+    let mut acquired = false;
+    let mut last_err = String::new();
+    for _ in 0..50 {
+        let mut ov = OVERLAPPED::default();
+        match unsafe {
+            LockFileEx(
+                handle,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+        } {
+            Ok(()) => {
+                acquired = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    if !acquired {
+        return Err(format!("lock busy {lock_path:?}: {last_err}"));
+    }
+    let res = op();
+    let mut ov2 = OVERLAPPED::default();
+    let _ = unsafe { UnlockFileEx(handle, 0, 1, 0, &mut ov2) };
+    res
 }
 
 /// Replaces `path` as a whole. On failure the old file stays.
@@ -1498,8 +1578,11 @@ mod tests {
         assert_eq!(assigned(&cfg, 0, "a"), Some("Genau"));
         assert_eq!(cfg.auto.default_profile.as_deref(), Some("Spiel (SDR)"));
         assert_eq!(read_file(&paths, "state.json"), state.as_bytes());
-        // Only the marker was added, so there is no copy.
-        assert_eq!(file_names(&paths), ["config.json", "state.json"]);
+        // Only the marker (plus the advisory lock file) was added, so there is no backup copy.
+        assert_eq!(
+            file_names(&paths),
+            ["config.json", "config.lock", "state.json"]
+        );
         let _ = fs::remove_dir_all(&paths.dir);
     }
 
@@ -1514,7 +1597,7 @@ mod tests {
         let cfg = paths.load_config(Vec::new()).unwrap();
         assert_eq!(profile_names(&cfg), ["Spiel (SDR) 2", "spiel (sdr)"]);
         assert_eq!(preset_names(&cfg), ["genau", "Nativ "]);
-        assert_eq!(file_names(&paths), ["config.json"]);
+        assert_eq!(file_names(&paths), ["config.json", "config.lock"]);
         let _ = fs::remove_dir_all(&paths.dir);
     }
 
@@ -1758,5 +1841,63 @@ mod tests {
         assert!(profile("Cinema", Some(true)).uses_hdr());
         assert!(!profile("HDR look in SDR", Some(false)).uses_hdr());
         assert!(!profile("HDR", None).uses_hdr());
+    }
+
+    #[test]
+    fn with_file_lock_fails_closed_when_locked_and_defaults_input_switch_off() {
+        let paths = temp_paths("lock-contention");
+        fs::create_dir_all(&paths.dir).unwrap();
+        let target = paths.dir.join("sample.json");
+        let lock_path = target.with_extension("lock");
+        let holder = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK,
+        };
+        use windows::Win32::System::IO::OVERLAPPED;
+        let mut ov = OVERLAPPED::default();
+        unsafe {
+            LockFileEx(
+                HANDLE(holder.as_raw_handle()),
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+            .unwrap();
+        }
+        let mut ran = false;
+        let err = with_file_lock(&target, || {
+            ran = true;
+            Ok(())
+        });
+        assert!(err.is_err());
+        assert!(!ran);
+        let mut ov2 = OVERLAPPED::default();
+        unsafe {
+            let _ = UnlockFileEx(HANDLE(holder.as_raw_handle()), 0, 1, 0, &mut ov2);
+        }
+        drop(holder);
+        with_file_lock(&target, || {
+            ran = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+
+        let m: MonitorDef = serde_json::from_str(
+            r#"{"Key":"m1","Name":"Test","Match":"TST","allow_input_switch":true}"#,
+        )
+        .unwrap();
+        assert!(!m.allow_input_switch);
+        let _ = fs::remove_dir_all(&paths.dir);
     }
 }

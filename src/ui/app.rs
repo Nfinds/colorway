@@ -767,7 +767,9 @@ fn run_assignment(backend: &dyn Backend, action: &Action) -> Result<(), String> 
             Action::Assign { app, profile } => assign::assign(cfg, app, profile).map(|_| ()),
             Action::Unassign { app } => assign::unassign(cfg, app).map(|_| ()),
             Action::SetHold { app, on } => assign::set_hold(cfg, app, *on),
-            Action::Apply { .. } | Action::SetAuto { .. } => Err("This needs the tray app.".into()),
+            Action::Apply { .. } | Action::SetAuto { .. } | Action::PauseAuto { .. } => {
+                Err("This needs the tray app.".into())
+            }
         }),
         Err(e) => Err(e),
     }

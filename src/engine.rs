@@ -12,7 +12,9 @@ use crate::color_math::{build_matrix, ColorAdjust, Mat3};
 use crate::config::{
     log_msg, AppConfig, AppPaths, AppState, ColorPreset, MonitorDef, MonitorSettings, ProfileDef,
 };
-use crate::display::{nvidia_driver_version, parse_hex_u8, Display};
+use crate::display::{
+    nvidia_driver_version, parse_hex_u8, read_edid_info, DdcBackoff, Display, ALLOWED_INPUT_SOURCES,
+};
 use crate::nvapi;
 
 struct BackoffState {
@@ -25,6 +27,16 @@ struct BackoffState {
 struct ColorTracker {
     last_applied: HashMap<u32, ColorAdjust>,
     watch_backoff: HashMap<u32, BackoffState>,
+    ddc_backoff: HashMap<String, DdcBackoff>,
+}
+
+fn should_restore_sdr_brightness(
+    was_hdr: bool,
+    target_hdr: Option<bool>,
+    preset_sets_brightness: bool,
+    ddc_sets_brightness: bool,
+) -> bool {
+    was_hdr && target_hdr == Some(false) && !preset_sets_brightness && !ddc_sets_brightness
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -225,6 +237,7 @@ impl Engine {
         if let Ok(mut t) = self.color_lock.lock() {
             t.watch_backoff.clear();
         }
+        nvapi::reset_circuit();
     }
 
     pub fn reload_state(&self) {
@@ -254,14 +267,16 @@ impl Engine {
                 return Err("config.json could not be loaded.".to_string());
             }
             let mut cfg = self.config.write().map_err(|_| "config lock poisoned")?;
-            let mut next = match self.paths.current_config()? {
-                Some(file) => file,
-                None => cfg.clone(),
-            };
-            let result = change(&mut next)?;
-            self.paths.save_config(&next)?;
-            *cfg = next;
-            Ok(result)
+            crate::config::with_file_lock(&self.paths.config(), || {
+                let mut next = match self.paths.current_config()? {
+                    Some(file) => file,
+                    None => cfg.clone(),
+                };
+                let result = change(&mut next)?;
+                self.paths.save_config(&next)?;
+                *cfg = next;
+                Ok(result)
+            })
         })();
         if let Err(e) = &saved {
             log_msg(&format!("Not saved: {e}"));
@@ -326,6 +341,101 @@ impl Engine {
         });
     }
 
+    pub fn ddc_backoff_remaining_secs(&self, key: &str) -> u64 {
+        let now = Instant::now();
+        self.color_lock
+            .lock()
+            .ok()
+            .and_then(|t| t.ddc_backoff.get(key).map(|b| b.remaining_secs(now)))
+            .unwrap_or(0)
+    }
+
+    pub fn ddc_backoff_allow(&self, key: &str) -> bool {
+        let now = Instant::now();
+        self.color_lock
+            .lock()
+            .ok()
+            .and_then(|t| t.ddc_backoff.get(key).map(|b| b.allow(now)))
+            .unwrap_or(true)
+    }
+
+    pub fn ddc_record_failure(&self, key: &str) -> u64 {
+        let now = Instant::now();
+        self.color_lock
+            .lock()
+            .ok()
+            .map(|mut t| {
+                t.ddc_backoff
+                    .entry(key.to_string())
+                    .or_default()
+                    .record_failure(now)
+            })
+            .unwrap_or(5)
+    }
+
+    pub fn ddc_record_success(&self, key: &str) {
+        if let Ok(mut t) = self.color_lock.lock() {
+            if let Some(b) = t.ddc_backoff.get_mut(key) {
+                b.record_success();
+            }
+        }
+    }
+
+    fn detect_osd_mode_checked(&self, d: &Display) -> Option<String> {
+        let sigs = &d.def.as_ref()?.mode_signatures;
+        if sigs.is_empty() {
+            return None;
+        }
+        let mkey = monitor_key(d);
+        if !self.ddc_backoff_allow(mkey) {
+            return None;
+        }
+        let Some(sess) = d.open_ddc() else {
+            self.ddc_record_failure(mkey);
+            return None;
+        };
+        let mode = crate::modesig::match_signature(sigs, |code| {
+            sess.read_vcp(code).map(|(current, _)| current)
+        });
+        self.ddc_record_success(mkey);
+        Some(mode)
+    }
+
+    pub fn brightness_bounds(d: &Display) -> (i32, i32) {
+        let Some(def) = d.def.as_ref() else {
+            return (0, 100);
+        };
+        let lo = def.brightness_min.clamp(0, 100);
+        let hi = def.brightness_max.clamp(lo, 100);
+        (lo, hi)
+    }
+
+    pub fn remember_sdr_brightness(&self, key: &str, pct: i32) {
+        let clamped = pct.clamp(0, 100);
+        let _ = self.update_state(|st| {
+            st.last_brightness_sdr.insert(key.to_string(), clamped);
+        });
+    }
+
+    pub fn remembered_sdr_brightness(&self, key: &str) -> Option<i32> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|st| st.last_brightness_sdr.get(key).copied())
+    }
+
+    fn clamp_raw_brightness(d: &Display, raw: u32, max: u32) -> (u32, i32) {
+        let (lo, hi) = Self::brightness_bounds(d);
+        if max == 0 {
+            return (raw, 0);
+        }
+        let min_raw = ((f64::from(max) * f64::from(lo)) / 100.0).round() as u32;
+        let max_raw = ((f64::from(max) * f64::from(hi)) / 100.0).round() as u32;
+        let clamped = raw.clamp(min_raw, max_raw);
+        let pct = ((f64::from(clamped) / f64::from(max)) * 100.0).round() as i32;
+        (clamped, pct)
+    }
+
     pub fn active_profile(&self) -> Option<ProfileDef> {
         let cfg = self.config.read().ok()?;
         let st = self.state.read().ok()?;
@@ -380,46 +490,50 @@ impl Engine {
         let mut report = Report::default();
         let dither = self.config.read().map(|c| c.dither).unwrap_or(true);
 
-        let Ok(mut tracker) = self.color_lock.lock() else {
-            return report;
-        };
-        if d.read_color().is_hdr_or_unknown() {
-            return report;
-        }
-        let id = match nvapi::display_id(&d.gdi_name) {
-            Ok(id) => id,
-            Err(e) => {
-                report.fail(format!("{}: {e}", d.label()));
+        let id = {
+            let Ok(mut tracker) = self.color_lock.lock() else {
+                return report;
+            };
+            if d.read_color().is_hdr_or_unknown() {
                 return report;
             }
-        };
+            let id = match nvapi::display_id(&d.gdi_name) {
+                Ok(id) => id,
+                Err(e) => {
+                    report.fail(format!("{}: {e}", d.label()));
+                    return report;
+                }
+            };
 
-        let m = Self::matrix_for(d, &p.adjust);
-        // Fix Bug 2: Never blindly rewrite an already-matching non-LUT matrix on startup/reconnect!
-        let action = gpu_action(
-            Some(&p.adjust),
-            nvapi::matrix_equals(nvapi::read_matrix(id).as_ref(), &m),
-            self.loaded_color(monitor_key(d)).as_ref(),
-            tracker.last_applied.get(&id),
-            force,
-        );
-        let result = match action {
-            GpuAction::Keep => Ok(false),
-            _ => write_gpu_color(id, &m, &p.adjust, action).map(|()| true),
-        };
-        match result {
-            Ok(written) => {
-                tracker.last_applied.insert(id, p.adjust.clone());
-                tracker.watch_backoff.remove(&id);
-                self.note_loaded_color(monitor_key(d), Some(&p.adjust));
-                if written {
-                    report.done(format!("{}: color \"{}\"", d.label(), p.name));
+            let m = Self::matrix_for(d, &p.adjust);
+            // Fix Bug 2: Never blindly rewrite an already-matching non-LUT matrix on startup/reconnect!
+            let action = gpu_action(
+                Some(&p.adjust),
+                nvapi::matrix_equals(nvapi::read_matrix(id).as_ref(), &m),
+                self.loaded_color(monitor_key(d)).as_ref(),
+                tracker.last_applied.get(&id),
+                force,
+            );
+            let result = match action {
+                GpuAction::Keep => Ok(false),
+                _ => write_gpu_color(id, &m, &p.adjust, action).map(|()| true),
+            };
+            match result {
+                Ok(written) => {
+                    tracker.last_applied.insert(id, p.adjust.clone());
+                    tracker.watch_backoff.remove(&id);
+                    self.note_loaded_color(monitor_key(d), Some(&p.adjust));
+                    if written {
+                        report.done(format!("{}: color \"{}\"", d.label(), p.name));
+                    }
+                }
+                Err((_rc, err)) => {
+                    report.fail(format!("{}: color \"{}\" ({err})", d.label(), p.name));
                 }
             }
-            Err((_rc, err)) => {
-                report.fail(format!("{}: color \"{}\" ({err})", d.label(), p.name));
-            }
-        }
+            id
+            // `tracker` (`self.color_lock`) is dropped here BEFORE DDC backoff helpers acquire it.
+        };
 
         if dither {
             match nvapi::ensure_dither_8bit_temporal(id) {
@@ -437,11 +551,19 @@ impl Engine {
         let want_six = d.def.as_ref().map(|x| x.six_axis).unwrap_or(false) && p.six_axis.is_some();
         let want_bright = p.brightness_percent.is_some();
         if want_six || want_bright {
+            let mkey = monitor_key(d);
+            if !self.ddc_backoff_allow(mkey) {
+                let wait = self.ddc_backoff_remaining_secs(mkey);
+                report.done(format!("{}: DDC/CI cooling down ({wait}s)", d.label()));
+                return report;
+            }
             match d.open_ddc() {
                 None => {
+                    self.ddc_record_failure(mkey);
                     report.fail(format!("{}: DDC/CI unavailable", d.label()));
                 }
                 Some(sess) => {
+                    let mut ddc_failed = false;
                     if let (true, Some(six)) = (
                         d.def.as_ref().map(|x| x.six_axis).unwrap_or(false),
                         p.six_axis,
@@ -453,25 +575,47 @@ impl Engine {
                                 continue;
                             }
                             if let Err(err) = sess.write_vcp(code, v) {
+                                ddc_failed = true;
                                 report.fail(format!("{}: {err}", d.label()));
                             }
                         }
                     }
                     if let Some(pct) = p.brightness_percent {
+                        let (lo, hi) = Self::brightness_bounds(d);
+                        let clamped_pct = pct.clamp(lo, hi);
                         if let Some((cur, max)) = sess.read_vcp(0x10) {
                             if max > 0 {
-                                let want = ((max as f64) * (pct.clamp(0, 100) as f64) / 100.0)
-                                    .round() as u32;
+                                let want =
+                                    ((max as f64) * (clamped_pct as f64) / 100.0).round() as u32;
                                 if cur != want {
                                     match sess.write_vcp(0x10, want) {
                                         Ok(()) => {
-                                            report.done(format!("{}: brightness {pct}%", d.label()))
+                                            self.remember_sdr_brightness(mkey, clamped_pct);
+                                            report.done(format!(
+                                                "{}: brightness {clamped_pct}%",
+                                                d.label()
+                                            ));
                                         }
-                                        Err(err) => report.fail(format!("{}: {err}", d.label())),
+                                        Err(err) => {
+                                            ddc_failed = true;
+                                            report.fail(format!("{}: {err}", d.label()));
+                                        }
                                     }
+                                } else {
+                                    self.remember_sdr_brightness(mkey, clamped_pct);
                                 }
+                            } else {
+                                ddc_failed = true;
                             }
+                        } else {
+                            ddc_failed = true;
+                            report.fail(format!("{}: DDC brightness read failed", d.label()));
                         }
+                    }
+                    if ddc_failed {
+                        self.ddc_record_failure(mkey);
+                    } else {
+                        self.ddc_record_success(mkey);
                     }
                 }
             }
@@ -546,8 +690,9 @@ impl Engine {
                 continue;
             };
             let mut c = d.read_color();
+            let was_hdr = c.is_hdr();
 
-            if s.hdr == Some(false) && c.is_hdr() {
+            if s.hdr == Some(false) && was_hdr {
                 let rc = d.set_hdr(false);
                 changes.switched(rc, format!("{}: HDR off (rc={rc})", d.label()));
                 wait_for_color_state(d, |st| !st.is_hdr(), Duration::from_millis(2000));
@@ -601,21 +746,123 @@ impl Engine {
                 .and_then(|p| p.brightness_percent)
                 .is_some();
 
-            if let Some(ref ddc_map) = s.ddc {
-                if !c.is_hdr_or_unknown() && s.hdr != Some(true) && !ddc_map.is_empty() {
+            let ddc_sets_brightness = s
+                .ddc
+                .as_ref()
+                .is_some_and(|m| m.keys().any(|k| parse_hex_u8(k) == Ok(0x10)));
+            let restore_sdr = should_restore_sdr_brightness(
+                was_hdr,
+                s.hdr,
+                preset_sets_brightness,
+                ddc_sets_brightness,
+            )
+            .then(|| self.remembered_sdr_brightness(key))
+            .flatten();
+
+            let has_ddc_work =
+                s.ddc.as_ref().is_some_and(|m| !m.is_empty()) || restore_sdr.is_some();
+            if has_ddc_work && !c.is_hdr_or_unknown() && s.hdr != Some(true) {
+                if !self.ddc_backoff_allow(key) {
+                    let wait = self.ddc_backoff_remaining_secs(key);
+                    changes.done(format!("{}: DDC/CI cooling down ({wait}s)", d.label()));
+                } else {
                     match d.open_ddc() {
-                        None => changes.fail(format!("{}: DDC/CI unavailable", d.label())),
+                        None => {
+                            self.ddc_record_failure(key);
+                            changes.fail(format!("{}: DDC/CI unavailable", d.label()));
+                        }
                         Some(sess) => {
-                            for (k, &v) in ddc_map {
-                                let Ok(code) = parse_hex_u8(k) else { continue };
-                                if code == 0x10 && preset_sets_brightness {
-                                    continue;
+                            let mut ddc_failed = false;
+                            if let Some(ref ddc_map) = s.ddc {
+                                for (k, &v) in ddc_map {
+                                    let Ok(code) = parse_hex_u8(k) else { continue };
+                                    if code == 0x10 && preset_sets_brightness {
+                                        continue;
+                                    }
+                                    if let Some((cur, max)) = sess.read_vcp(code) {
+                                        let (target, pct_opt) = if code == 0x10 {
+                                            if max == 0 {
+                                                ddc_failed = true;
+                                                changes.fail(format!(
+                                                    "{}: DDC brightness max is 0",
+                                                    d.label()
+                                                ));
+                                                continue;
+                                            }
+                                            let (c, pct) = Self::clamp_raw_brightness(d, v, max);
+                                            (c, Some(pct))
+                                        } else {
+                                            (v, None)
+                                        };
+                                        if cur == target {
+                                            if let Some(pct) = pct_opt {
+                                                self.remember_sdr_brightness(key, pct);
+                                            }
+                                            continue;
+                                        }
+                                        let line = format!("{}: DDC {k}={target}", d.label());
+                                        let res = sess.write_vcp(code, target);
+                                        if res.is_ok() {
+                                            if let Some(pct) = pct_opt {
+                                                self.remember_sdr_brightness(key, pct);
+                                            }
+                                        } else {
+                                            ddc_failed = true;
+                                        }
+                                        changes.written(line, res);
+                                    } else if code == 0x10 {
+                                        // Refuse un-clamped blind brightness writes when max is unreadable.
+                                        ddc_failed = true;
+                                        changes.fail(format!(
+                                            "{}: DDC brightness read failed",
+                                            d.label()
+                                        ));
+                                    } else {
+                                        let line = format!("{}: DDC {k}={v}", d.label());
+                                        let res = sess.write_vcp(code, v);
+                                        if res.is_err() {
+                                            ddc_failed = true;
+                                        }
+                                        changes.written(line, res);
+                                    }
                                 }
-                                if sess.read_vcp(code).map(|(cur, _)| cur) == Some(v) {
-                                    continue;
+                            }
+                            if let Some(saved_pct) = restore_sdr {
+                                let (lo, hi) = Self::brightness_bounds(d);
+                                let clamped_pct = saved_pct.clamp(lo, hi);
+                                if let Some((cur, max)) = sess.read_vcp(0x10) {
+                                    if max > 0 {
+                                        let want = ((max as f64) * (clamped_pct as f64) / 100.0)
+                                            .round()
+                                            as u32;
+                                        if cur != want {
+                                            let line = format!(
+                                                "{}: brightness restored {clamped_pct}%",
+                                                d.label()
+                                            );
+                                            let res = sess.write_vcp(0x10, want);
+                                            if res.is_err() {
+                                                ddc_failed = true;
+                                            }
+                                            changes.written(line, res);
+                                        }
+                                    } else {
+                                        ddc_failed = true;
+                                        changes.fail(format!(
+                                            "{}: DDC brightness max is 0",
+                                            d.label()
+                                        ));
+                                    }
+                                } else {
+                                    ddc_failed = true;
+                                    changes
+                                        .fail(format!("{}: DDC brightness read failed", d.label()));
                                 }
-                                let line = format!("{}: DDC {k}={v}", d.label());
-                                changes.written(line, sess.write_vcp(code, v));
+                            }
+                            if ddc_failed {
+                                self.ddc_record_failure(key);
+                            } else {
+                                self.ddc_record_success(key);
                             }
                         }
                     }
@@ -695,7 +942,8 @@ impl Engine {
             ));
             return report;
         };
-        if d.detect_osd_mode()
+        if self
+            .detect_osd_mode_checked(d)
             .as_deref()
             .map(|m| m.to_ascii_lowercase().starts_with("creator"))
             .unwrap_or(false)
@@ -765,7 +1013,8 @@ impl Engine {
                 }
             }
 
-            if d.detect_osd_mode()
+            if self
+                .detect_osd_mode_checked(&d)
                 .as_deref()
                 .map(|mode| mode.to_ascii_lowercase().starts_with("creator"))
                 .unwrap_or(false)
@@ -881,8 +1130,8 @@ impl Engine {
                 if !preset_name.is_empty() && s.hdr != Some(true) && !c.is_hdr_or_unknown() {
                     if let Some(p) = cfg.find_preset(preset_name) {
                         if !Self::gpu_matches(&d, p)
-                            && !d
-                                .detect_osd_mode()
+                            && !self
+                                .detect_osd_mode_checked(&d)
                                 .as_deref()
                                 .map(|m| m.to_ascii_lowercase().starts_with("creator"))
                                 .unwrap_or(false)
@@ -934,7 +1183,13 @@ impl Engine {
                     Self::describe_gpu_color(d, c)
                 ));
             }
-            if let Some(sess) = d.open_ddc() {
+            let mkey = monitor_key(d);
+            if !self.ddc_backoff_allow(mkey) {
+                let wait = self.ddc_backoff_remaining_secs(mkey);
+                out.push_str(&format!(
+                    "  Brightness: cooling down ({wait}s)   Contrast: n/a\n"
+                ));
+            } else if let Some(sess) = d.open_ddc() {
                 let b = sess
                     .read_vcp(0x10)
                     .map(|(c, m)| format!("{c}/{m}"))
@@ -945,9 +1200,10 @@ impl Engine {
                     .unwrap_or_else(|| "n/a".into());
                 out.push_str(&format!("  Brightness: {b}   Contrast: {k}\n"));
             } else {
+                self.ddc_record_failure(mkey);
                 out.push_str("  Brightness: n/a   Contrast: n/a\n");
             }
-            if let Some(osd) = d.detect_osd_mode() {
+            if let Some(osd) = self.detect_osd_mode_checked(d) {
                 out.push_str(&format!("  Monitor mode (detected via DDC): {osd}\n"));
             }
         }
@@ -962,6 +1218,102 @@ impl Engine {
             out.push('\n');
         }
         out
+    }
+
+    /// Anonymized JSON display inventory including EDID/CTA-861.3 metadata (no serial numbers).
+    pub fn displays_json(&self) -> serde_json::Value {
+        let cfg = self.config.read().map(|c| c.clone()).ok();
+        let displays = Display::enumerate(cfg.as_ref());
+        let allowed_inputs: Vec<serde_json::Value> = ALLOWED_INPUT_SOURCES
+            .iter()
+            .map(|(code, label)| serde_json::json!({"code": format!("0x{code:02X}"), "label": label}))
+            .collect();
+        let items: Vec<serde_json::Value> = displays
+            .iter()
+            .map(|d| {
+                let key = d.def.as_ref().map(|x| x.key.as_str());
+                let edid = read_edid_info(&d.device_path);
+                let mode = d.read_color();
+                let allow_input_switch = d.def.as_ref().is_some_and(|x| x.allow_input_switch);
+                let (b_min, b_max) = Self::brightness_bounds(d);
+                let gpu_color = cfg
+                    .as_ref()
+                    .map(|c| Self::describe_gpu_color(d, c).to_string());
+                let mkey = monitor_key(d);
+                let brightness = if self.ddc_backoff_allow(mkey) {
+                    match d.open_ddc() {
+                        Some(sess) => sess
+                            .read_vcp(0x10)
+                            .map(|(cur, max)| serde_json::json!({"current": cur, "max": max})),
+                        None => {
+                            self.ddc_record_failure(mkey);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                serde_json::json!({
+                    "key": key,
+                    "label": d.label(),
+                    "gdi_name": d.gdi_name,
+                    "target_id": d.target_id,
+                    "color_mode": mode.to_string(),
+                    "hdr_on": mode.is_hdr(),
+                    "gpu_color": gpu_color,
+                    "brightness": brightness,
+                    "brightness_bounds": [b_min, b_max],
+                    "allow_input_switch": allow_input_switch,
+                    "allowed_input_sources": allowed_inputs,
+                    "edid": edid,
+                })
+            })
+            .collect();
+        serde_json::json!({ "displays": items })
+    }
+
+    pub fn profiles_json(&self) -> serde_json::Value {
+        let active = self.active_profile().map(|p| p.name);
+        let profiles: Vec<serde_json::Value> = self
+            .config
+            .read()
+            .map(|c| {
+                c.profiles
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "name": p.name,
+                            "hotkey": p.hotkey,
+                            "hdr": p.uses_hdr(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        serde_json::json!({ "active_profile": active, "profiles": profiles })
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        let active = self.active_profile().map(|p| p.name);
+        let auto_enabled = self.auto_enabled();
+        let nvapi_ok = nvapi::is_available();
+        let csc_breaker_tripped = nvapi::circuit_tripped();
+        let driver = nvidia_driver_version();
+        let displays = self.displays_json()["displays"].clone();
+        let diffs = self
+            .active_profile()
+            .map(|p| self.verify(&p))
+            .unwrap_or_default();
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "active_profile": active,
+            "auto_switch": auto_enabled,
+            "nvidia_driver": driver,
+            "nvapi_available": nvapi_ok,
+            "csc_circuit_tripped": csc_breaker_tripped,
+            "displays": displays,
+            "differences": diffs,
+        })
     }
 
     pub fn learn_scan_diff(
@@ -1255,6 +1607,98 @@ mod tests {
         assert_eq!(refused, Err("no".into()));
         assert!(engine.config.read().unwrap().dither);
         assert!(!paths.config().exists());
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn restores_sdr_brightness_only_on_hdr_exit_without_override() {
+        assert!(should_restore_sdr_brightness(
+            true,
+            Some(false),
+            false,
+            false
+        ));
+        assert!(!should_restore_sdr_brightness(true, None, false, false));
+        assert!(!should_restore_sdr_brightness(
+            false,
+            Some(false),
+            false,
+            false
+        ));
+        assert!(!should_restore_sdr_brightness(
+            true,
+            Some(true),
+            false,
+            false
+        ));
+        assert!(!should_restore_sdr_brightness(
+            true,
+            Some(false),
+            true,
+            false
+        ));
+        assert!(!should_restore_sdr_brightness(
+            true,
+            Some(false),
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn brightness_memory_and_bounds_clamping() {
+        let dir = std::env::temp_dir().join(format!("mp-test-bmem-{}", std::process::id()));
+        let paths = AppPaths { dir };
+        let _ = fs::remove_dir_all(&paths.dir);
+        let cfg = AppConfig::default_with_monitors(Vec::new());
+        let engine = Engine::for_test(paths.clone(), cfg);
+        engine.remember_sdr_brightness("m1", 42);
+        assert_eq!(engine.remembered_sdr_brightness("m1"), Some(42));
+        engine.remember_sdr_brightness("m1", 120);
+        assert_eq!(engine.remembered_sdr_brightness("m1"), Some(100));
+        let reloaded = paths.load_state();
+        assert_eq!(reloaded.last_brightness_sdr.get("m1"), Some(&100));
+
+        let d = Display {
+            gdi_name: r"\\.\DISPLAY1".into(),
+            device_path: String::new(),
+            friendly_name: "Test".into(),
+            adapter: windows::Win32::Foundation::LUID::default(),
+            source_id: 0,
+            target_id: 0,
+            edid_primaries: None,
+            def: Some(MonitorDef {
+                key: "m1".into(),
+                name: "Test".into(),
+                match_str: "TST".into(),
+                primaries: None,
+                six_axis: false,
+                mode_signatures: Vec::new(),
+                ddc_delay_ms: 50,
+                brightness_min: 15,
+                brightness_max: 80,
+                allow_input_switch: false,
+            }),
+        };
+        assert_eq!(Engine::clamp_raw_brightness(&d, 250, 250), (200, 80));
+        assert_eq!(Engine::clamp_raw_brightness(&d, 5, 250), (38, 15));
+        assert_eq!(Engine::clamp_raw_brightness(&d, 125, 250), (125, 50));
+
+        // Prove apply_preset does NOT keep color_lock held across DDC backoff helpers.
+        let src = include_str!("engine.rs");
+        let ap = src
+            .split("pub fn apply_preset(")
+            .nth(1)
+            .unwrap()
+            .split("fn switch_off(")
+            .next()
+            .unwrap();
+        let lock_open = ap.find("self.color_lock.lock()").unwrap();
+        let dither_at = ap.find("if dither {").unwrap();
+        let backoff_at = ap.find("self.ddc_backoff_allow(").unwrap();
+        let guard_scope = ap[lock_open..dither_at].replace("\r\n", "\n");
+        assert!(guard_scope.contains("\n        };"));
+        assert!(dither_at < backoff_at);
         let _ = fs::remove_dir_all(&paths.dir);
     }
 }

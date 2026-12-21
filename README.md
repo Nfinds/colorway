@@ -25,7 +25,7 @@ Desktop work wants sRGB, a game wants the full gamut, a film wants HDR. On Windo
 - **Stays correct.** After a driver update, a monitor reconnect or waking from sleep the active profile is applied again. *Check again* compares every display with its profile.
 - **Knows the monitor's own mode.** Colorway learns the DDC/CI signature of the monitor's picture modes, so it can tell when someone changed the mode in the monitor menu.
 - **Keyboard first.** A hotkey per profile, <kbd>Ctrl</kbd>+<kbd>K</kbd> for every action, light and dark theme following Windows.
-- **For AI assistants.** `Colorway.exe --mcp` is a local [MCP](https://modelcontextprotocol.io) server: an assistant can read the status, list and apply profiles, turn automatic switching on or off and assign apps. It cannot send raw monitor commands.
+- **For AI assistants.** `Colorway.exe --mcp` is a local [MCP](https://modelcontextprotocol.io) server (8 tools): an assistant can read status, anonymized EDID/HDR metadata and profiles, apply profiles, temporarily pause automatic switching (`pause_auto`, `0–480 min`), toggle auto switch and assign apps. It cannot send raw monitor or input-switch commands.
 - **Light in the background.** The tray app is a plain Win32 program without an async runtime. App changes arrive as Windows events; a few light timers handle the switch delays and a periodic check. Windows open as separate processes and give their memory back when closed.
 
 <table>
@@ -105,7 +105,7 @@ Add Colorway to an MCP client such as Claude Desktop:
 { "mcpServers": { "colorway": { "command": "C:\\path\\to\\Colorway.exe", "args": ["--mcp"] } } }
 ```
 
-Tools: `get_status`, `list_profiles`, `apply_profile`, `set_auto_switch`, `assign_app`, `remove_assignment`. Requests go to the running tray app. Raw monitor commands are not offered, and window titles, program paths and media titles are not passed on.
+Tools: `get_status`, `get_display_info`, `list_profiles`, `apply_profile`, `set_auto_switch`, `pause_auto`, `assign_app`, `remove_assignment`. Requests go to the running tray app. Raw monitor commands and input switches are not offered, and window titles, program paths, EDID serial numbers and media titles are omitted or redacted.
 
 ## Command line
 
@@ -114,7 +114,11 @@ Colorway.exe                          Start the tray, or open the window if it r
 Colorway.exe --open | --lab           Open the window, or open it in Color Lab
 Colorway.exe --status                 Print the state of every display (read only)
 Colorway.exe --verify                 Check the active profile (exit code 0 = matches)
+Colorway.exe --profiles               List configured profiles
+Colorway.exe --displays               List displays and anonymized EDID/HDR metadata
 Colorway.exe --apply "<profile>"      Apply a profile
+Colorway.exe --pause <0..480>         Pause auto switch for minutes (0 resumes)
+Colorway.exe --input <key> <code>     Switch input (0x60, opt-in via AllowInputSwitch)
 Colorway.exe --safe-reset             Turn GPU color off and clear active profile
 Colorway.exe --rule <exe> <path> <t>  Show which rule an app would match
 Colorway.exe --scan <key>             Read all DDC/CI codes (read only)
@@ -124,7 +128,14 @@ Colorway.exe --mcp                    MCP server over standard input and output
 Colorway.exe --demo [view] [scene]    The window with invented data, touches nothing
 ```
 
-`--config-dir <dir>` uses another folder for the configuration, `--out <file>` writes the output to a file. `Colorway.exe --help` lists every option, including the low-level GPU color commands. A `<key>` is a display's key under `Monitors` in `config.json`.
+Add `--json` to `--status`, `--verify`, `--profiles`, or `--displays` for machine-readable output. `--config-dir <dir>` uses another folder for the configuration, `--out <file>` writes the output to a file. `Colorway.exe --help` lists every option, including the low-level GPU color commands. A `<key>` is a display's key under `Monitors` in `config.json`.
+
+## Reliability & Opt-in Controls (v1.5.0)
+
+- **Clean-room EDID 1.4 & CTA-861.3 parser:** Validates magic header, base & extension checksums, extracts 10-bit CIE primaries and Type-1 HDR Static Metadata (EOTFs, peak/avg/min luminance) without exposing serial numbers, and warns on fake sRGB primaries.
+- **Display & panel safety:** Per-monitor DDC/CI exponential backoff (`5 s → 15 s → 60 s → 300 s`, shared across applies, OSD detection, and status/display queries), configurable inter-command delay (`DdcDelayMs`, default `50 ms`), brightness bounds (`BrightnessMin`/`BrightnessMax` enforced for presets and `Ddc["0x10"]`), SDR brightness memory restored on HDR exit when not overridden, and a per-display NVAPI CSC circuit breaker (trips after 3 consecutive non-`-104` failures; reset on config reload).
+- **Opt-in input switching (`0x60`):** Disabled by default (`"AllowInputSwitch": false`). When enabled per monitor, `--input <key> <code>` accepts only standard MCCS 2.2a video input codes (`0x01`, `0x03`, `0x0F`, `0x10`, `0x11`, `0x12`, `0x13`, `0x1B`, `0x1C`) and never writes `0xD6`.
+- **Cross-process safety:** Exclusive lock files (`LockFileEx` with `LOCKFILE_FAIL_IMMEDIATELY`, bounded retry, fail-closed) protect `config.json` and `state.json` writes; the tray serves IPC status and anonymized display info from non-blocking caches refreshed off the pipe thread.
 
 ## How it works
 

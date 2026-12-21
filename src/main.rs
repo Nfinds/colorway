@@ -7,6 +7,7 @@ mod color_math;
 mod config;
 mod display;
 mod dpapi;
+mod edid;
 mod engine;
 mod ipc;
 mod jellyfin;
@@ -44,6 +45,7 @@ fn main() {
 
     let mut config_dir: Option<PathBuf> = None;
     let mut out_file: Option<PathBuf> = None;
+    let mut json_out = false;
     let mut window = ui::Options::default();
     let mut args: Vec<String> = Vec::new();
     let mut i = 0;
@@ -54,6 +56,9 @@ fn main() {
         } else if raw_args[i] == "--out" && i + 1 < raw_args.len() {
             out_file = Some(PathBuf::from(&raw_args[i + 1]));
             i += 2;
+        } else if raw_args[i] == "--json" {
+            json_out = true;
+            i += 1;
         } else if raw_args[i] == "--screenshot" && i + 1 < raw_args.len() {
             window.screenshot = Some(PathBuf::from(&raw_args[i + 1]));
             i += 2;
@@ -166,7 +171,7 @@ fn main() {
         .unwrap_or(false);
 
     if is_cli {
-        let code = run_cli(&args, paths, out_file.as_deref());
+        let code = run_cli(&args, paths, out_file.as_deref(), json_out);
         std::process::exit(code);
     }
 
@@ -209,7 +214,12 @@ fn main() {
     }
 }
 
-fn run_cli(args: &[String], paths: AppPaths, out_file: Option<&std::path::Path>) -> i32 {
+fn run_cli(
+    args: &[String],
+    paths: AppPaths,
+    out_file: Option<&std::path::Path>,
+    json_out: bool,
+) -> i32 {
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
@@ -231,7 +241,11 @@ fn run_cli(args: &[String], paths: AppPaths, out_file: Option<&std::path::Path>)
                 "  Colorway.exe --lab                    Open the window in Color Lab\n",
                 "  Colorway.exe --status                 Print the current state\n",
                 "  Colorway.exe --verify                 Check the active profile\n",
+                "  Colorway.exe --profiles               List configured profiles\n",
+                "  Colorway.exe --displays               List displays and anonymized EDID metadata\n",
                 "  Colorway.exe --apply \"<profile>\"      Apply a profile\n",
+                "  Colorway.exe --pause <0..480>         Pause auto switch for minutes (0 resumes)\n",
+                "  Colorway.exe --input <key> <code>     Switch input (0x60, requires AllowInputSwitch)\n",
                 "  Colorway.exe --rule <exe> <path> <t>  Test an auto switch rule\n",
                 "  Colorway.exe --csc-get <key>          Read the GPU CSC state\n",
                 "  Colorway.exe --csc-off <key>          Turn the GPU CSC off\n",
@@ -247,6 +261,7 @@ fn run_cli(args: &[String], paths: AppPaths, out_file: Option<&std::path::Path>)
                 "<key> is a display's key from \"Monitors\" in config.json.\n",
                 "\n",
                 "Options:\n",
+                "  --json               Print structured JSON (--status, --verify, --profiles, --displays)\n",
                 "  --out <file>         Write the output to a file\n",
                 "  --config-dir <dir>   Other folder for config.json/state.json\n",
                 "  --theme light|dark   Window theme instead of the Windows setting\n",
@@ -317,21 +332,179 @@ fn run_cli(args: &[String], paths: AppPaths, out_file: Option<&std::path::Path>)
         }
         "--status" => {
             let engine = Engine::new(paths);
-            out.push_str(&engine.status_text());
+            if json_out {
+                out.push_str(
+                    &serde_json::to_string_pretty(&engine.status_json()).unwrap_or_default(),
+                );
+                out.push('\n');
+            } else {
+                out.push_str(&engine.status_text());
+            }
+        }
+        "--profiles" => {
+            let engine = Engine::new(paths);
+            if json_out {
+                out.push_str(
+                    &serde_json::to_string_pretty(&engine.profiles_json()).unwrap_or_default(),
+                );
+                out.push('\n');
+            } else if let Ok(cfg) = engine.config.read() {
+                let active = engine.active_profile().map(|p| p.name);
+                for p in &cfg.profiles {
+                    let mark = if active.as_deref() == Some(p.name.as_str()) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let hk = p.hotkey.as_deref().unwrap_or("-");
+                    out.push_str(&format!("{mark} {}  [{hk}]\n", p.name));
+                }
+            }
+        }
+        "--displays" => {
+            let engine = Engine::new(paths);
+            let data = engine.displays_json();
+            if json_out {
+                out.push_str(&serde_json::to_string_pretty(&data).unwrap_or_default());
+                out.push('\n');
+            } else if let Some(items) = data.get("displays").and_then(|v| v.as_array()) {
+                for item in items {
+                    let label = item["label"].as_str().unwrap_or("?");
+                    let key = item["key"].as_str().unwrap_or("-");
+                    let mode = item["color_mode"].as_str().unwrap_or("?");
+                    let allow = item["allow_input_switch"].as_bool().unwrap_or(false);
+                    let edid_status = item["edid"]["status"].as_str().unwrap_or("?");
+                    let ver = item["edid"]["edid_version"].as_str().unwrap_or("-");
+                    out.push_str(&format!(
+                        "{label}  [key={key}]  {mode}  EDID {ver} ({edid_status})  input_switch={}\n",
+                        if allow { "opt-in" } else { "off" }
+                    ));
+                    if let Some(warn) = item["edid"]["srgb_warning"].as_str() {
+                        out.push_str(&format!("  Warning: {warn}\n"));
+                    }
+                    if let Some(nits) = item["edid"]["hdr"]["max_luminance_nits"].as_f64() {
+                        out.push_str(&format!("  HDR max luminance: {nits:.0} cd/m^2\n"));
+                    }
+                }
+            }
+        }
+        "--pause" => {
+            let raw = args.get(1).map(String::as_str).unwrap_or("");
+            let parsed = (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| raw.parse::<u64>().ok())
+                .flatten();
+            match parsed {
+                Some(minutes) if minutes <= 480 => {
+                    let cmd = actions::Action::PauseAuto { minutes }.command();
+                    match ipc::request(&cmd) {
+                        Ok(reply) => {
+                            out.push_str(&reply);
+                            out.push('\n');
+                        }
+                        Err(e) => {
+                            out.push_str(&format!("{e}\n"));
+                            code = 1;
+                        }
+                    }
+                }
+                _ => {
+                    out.push_str("Usage: Colorway.exe --pause <0..480>\n");
+                    code = 2;
+                }
+            }
+        }
+        "--input" => {
+            let key = args.get(1).map(String::as_str).unwrap_or("");
+            let code_arg = args.get(2).map(String::as_str).unwrap_or("");
+            let Ok(vcp_val) = display::parse_hex_u8(code_arg) else {
+                out.push_str("Usage: Colorway.exe --input <key> <hex-code>\n");
+                out.push_str("Allowed: 0x01, 0x03, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x1B, 0x1C\n");
+                code = 2;
+                return emit_cli(&out, out_file, code);
+            };
+            if display::input_source_label(vcp_val).is_none() {
+                out.push_str(&format!(
+                    "Input source 0x{vcp_val:02X} is not allowed. Allowed: 0x01, 0x03, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x1B, 0x1C\n"
+                ));
+                code = 2;
+                return emit_cli(&out, out_file, code);
+            }
+            let engine = Engine::new(paths);
+            let disp = engine
+                .displays()
+                .into_iter()
+                .find(|d| d.def.as_ref().map(|x| x.key == key).unwrap_or(false));
+            match disp {
+                None => {
+                    out.push_str("Monitor not found\n");
+                    code = 2;
+                }
+                Some(d) => {
+                    let allowed = d.def.as_ref().is_some_and(|x| x.allow_input_switch);
+                    if !allowed {
+                        out.push_str(
+                            "Input switching (0x60) is disabled for this monitor. Set \"AllowInputSwitch\": true in config.json to opt in.\n",
+                        );
+                        code = 2;
+                    } else if let Some(sess) = d.open_ddc() {
+                        match sess.set_input_source(vcp_val, allowed) {
+                            Ok(()) => {
+                                let label = display::input_source_label(vcp_val).unwrap_or("?");
+                                out.push_str(&format!(
+                                    "{}: switched input to 0x{vcp_val:02X} ({label})\n",
+                                    d.label()
+                                ));
+                            }
+                            Err(e) => {
+                                out.push_str(&format!("{e}\n"));
+                                code = 1;
+                            }
+                        }
+                    } else {
+                        out.push_str(&format!("{}: DDC/CI unavailable\n", d.label()));
+                        code = 1;
+                    }
+                }
+            }
         }
         "--verify" => {
             let engine = Engine::new(paths);
             if let Some(p) = engine.active_profile() {
                 let diffs = engine.verify(&p);
-                if diffs.is_empty() {
+                let ok = diffs.is_empty();
+                if json_out {
+                    out.push_str(
+                        &serde_json::to_string_pretty(&serde_json::json!({
+                            "active_profile": p.name,
+                            "ok": ok,
+                            "differences": diffs,
+                        }))
+                        .unwrap_or_default(),
+                    );
+                    out.push('\n');
+                } else if ok {
                     out.push_str("OK\n");
                 } else {
                     out.push_str(&diffs.join("\n"));
                     out.push('\n');
+                }
+                if !ok {
                     code = 1;
                 }
             } else {
-                out.push_str("No active profile configured.\n");
+                if json_out {
+                    out.push_str(
+                        &serde_json::to_string_pretty(&serde_json::json!({
+                            "active_profile": null,
+                            "ok": false,
+                            "error": "No active profile configured.",
+                        }))
+                        .unwrap_or_default(),
+                    );
+                    out.push('\n');
+                } else {
+                    out.push_str("No active profile configured.\n");
+                }
                 code = 2;
             }
         }
@@ -558,6 +731,10 @@ fn run_cli(args: &[String], paths: AppPaths, out_file: Option<&std::path::Path>)
         }
     }
 
+    emit_cli(&out, out_file, code)
+}
+
+fn emit_cli(out: &str, out_file: Option<&std::path::Path>, code: i32) -> i32 {
     if let Some(f) = out_file {
         if let Some(parent) = f.parent() {
             if !parent.as_os_str().is_empty() {

@@ -150,6 +150,8 @@ pub struct AutoSwitch {
     /// Windows that matched a rule, the one that matched last at the end.
     matched: Vec<Matched>,
     jellyfin: Arc<JellyfinWatch>,
+    /// Temporary runtime-only pause deadline (`SystemTime` stays accurate across standby/hibernate).
+    pause_until: Option<std::time::SystemTime>,
 }
 
 impl AutoSwitch {
@@ -168,7 +170,47 @@ impl AutoSwitch {
             last_app: None,
             matched: Vec::new(),
             jellyfin,
+            pause_until: None,
         }
+    }
+
+    /// Temporarily pauses automatic switching for `1..=480` minutes without changing `auto.enabled`.
+    /// Passing `0` clears the pause immediately.
+    pub fn pause_for_minutes(&mut self, minutes: u64, now: std::time::SystemTime) {
+        if minutes == 0 {
+            self.pause_until = None;
+            return;
+        }
+        let clamped = minutes.clamp(1, 480);
+        self.pause_until = Some(now + std::time::Duration::from_secs(clamped * 60));
+        self.reset();
+    }
+
+    pub fn has_pause(&self) -> bool {
+        self.pause_until.is_some()
+    }
+
+    pub fn pause_remaining_secs(&mut self, now: std::time::SystemTime) -> u64 {
+        let Some(until) = self.pause_until else {
+            return 0;
+        };
+        let max_pause = std::time::Duration::from_secs(480 * 60);
+        match until.duration_since(now) {
+            Ok(d) if d <= max_pause && !d.is_zero() => (d.as_millis() as u64).div_ceil(1000),
+            Ok(d) if d > max_pause => {
+                // Guard against backwards system-clock jumps freezing auto-switch indefinitely.
+                self.pause_until = None;
+                0
+            }
+            _ => {
+                self.pause_until = None;
+                0
+            }
+        }
+    }
+
+    pub fn is_paused(&mut self, now: std::time::SystemTime) -> bool {
+        self.pause_remaining_secs(now) > 0
     }
 
     pub fn refresh_monitor(&mut self, cfg: &AppConfig, displays: &[Display]) {
@@ -400,6 +442,9 @@ impl AutoSwitch {
         cfg: &AppConfig,
         active_profile: Option<&str>,
     ) -> Option<(String, SwitchReason)> {
+        if self.is_paused(std::time::SystemTime::now()) {
+            return None;
+        }
         let hwnd = unsafe { GetForegroundWindow() };
         let front = self.app_window(hwnd);
         self.note_app_window(front);
@@ -1601,6 +1646,10 @@ mod tests {
                 primaries: None,
                 six_axis: false,
                 mode_signatures: Vec::new(),
+                ddc_delay_ms: 50,
+                brightness_min: 0,
+                brightness_max: 100,
+                allow_input_switch: false,
             }),
             edid_primaries: None,
         }
@@ -1647,5 +1696,27 @@ mod tests {
         let log = r.log_text();
         assert_eq!(log, "Jellyfin playback (HDR10)");
         assert!(!log.contains("Secret"));
+    }
+
+    #[test]
+    fn pause_timer_uses_system_time_and_clamps_bounds() {
+        let mut s = Sim::new();
+        let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        s.auto.pause_for_minutes(30, t0);
+        assert!(s.auto.is_paused(t0));
+        assert_eq!(s.auto.pause_remaining_secs(t0), 1800);
+        assert!(!s.auto.is_paused(t0 + std::time::Duration::from_secs(1801)));
+        // Clamp huge values to 480 min (8 h).
+        s.auto.pause_for_minutes(9999, t0);
+        assert_eq!(s.auto.pause_remaining_secs(t0), 480 * 60);
+        // Zero clears pause immediately.
+        s.auto.pause_for_minutes(0, t0);
+        assert!(!s.auto.is_paused(t0));
+        // Backwards clock jump exceeding 480 min must clear the pause instead of freezing auto-switch.
+        s.auto.pause_for_minutes(30, t0);
+        assert!(s.auto.has_pause());
+        let far_past = t0 - std::time::Duration::from_secs(481 * 60);
+        assert!(!s.auto.is_paused(far_past));
+        assert!(!s.auto.has_pause());
     }
 }

@@ -157,6 +157,10 @@ mod tests {
             primaries: None,
             six_axis: false,
             mode_signatures: Vec::new(),
+            ddc_delay_ms: 50,
+            brightness_min: 0,
+            brightness_max: 100,
+            allow_input_switch: false,
         });
         cfg
     }

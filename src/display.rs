@@ -45,9 +45,67 @@ const CPST_STANDARD_DISPLAY_COLOR_MODE: i32 = 7;
 const CLASS_MONITOR: u32 = 0x6D6E7472; // 'mntr'
 
 /// Safe VCP whitelist for DDC/CI writes (Brightness, Contrast, Color Preset, RGB Gain, 6-Axis Saturation).
+/// Note: VCP `0x60` (Input Source) is NOT in this default whitelist; use `DdcSession::set_input_source`
+/// which requires explicit per-monitor `AllowInputSwitch: true` opt-in.
 pub const WRITABLE_VCP: &[u8] = &[
     0x10, 0x12, 0x14, 0x16, 0x18, 0x1A, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E,
 ];
+
+/// Standard VESA MCCS 2.2a Input Source codes allowed when `AllowInputSwitch` is explicitly enabled.
+pub const ALLOWED_INPUT_SOURCES: &[(u8, &str)] = &[
+    (0x01, "VGA-1"),
+    (0x03, "DVI-1"),
+    (0x0F, "DisplayPort-1"),
+    (0x10, "DisplayPort-2"),
+    (0x11, "HDMI-1"),
+    (0x12, "HDMI-2"),
+    (0x13, "HDMI-3"),
+    (0x1B, "USB-C / DP Alt"),
+    (0x1C, "USB-C / Alt-2"),
+];
+
+pub fn input_source_label(code: u8) -> Option<&'static str> {
+    ALLOWED_INPUT_SOURCES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, label)| *label)
+}
+
+/// Per-monitor exponential backoff (5 s -> 15 s -> 60 s -> 300 s) protecting OLED pixel-refresh cycles.
+#[derive(Debug, Clone, Default)]
+pub struct DdcBackoff {
+    failures: u32,
+    next_allowed: Option<std::time::Instant>,
+}
+
+impl DdcBackoff {
+    const STEPS_SECS: [u64; 4] = [5, 15, 60, 300];
+
+    pub fn allow(&self, now: std::time::Instant) -> bool {
+        self.next_allowed.is_none_or(|until| now >= until)
+    }
+
+    pub fn remaining_secs(&self, now: std::time::Instant) -> u64 {
+        self.next_allowed
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+            .map(|d| (d.as_millis() as u64).div_ceil(1000))
+            .unwrap_or(0)
+    }
+
+    pub fn record_failure(&mut self, now: std::time::Instant) -> u64 {
+        let idx = (self.failures as usize).min(Self::STEPS_SECS.len() - 1);
+        let secs = Self::STEPS_SECS[idx];
+        self.failures = self.failures.saturating_add(1);
+        self.next_allowed = Some(now + std::time::Duration::from_secs(secs));
+        secs
+    }
+
+    pub fn record_success(&mut self) {
+        self.failures = 0;
+        self.next_allowed = None;
+    }
+}
 
 #[repr(C)]
 struct TargetName {
@@ -339,6 +397,10 @@ impl Display {
                 primaries: d.edid_primaries.or(Some(Primaries::SRGB)),
                 six_axis: false,
                 mode_signatures: Vec::new(),
+                ddc_delay_ms: 50,
+                brightness_min: 0,
+                brightness_max: 100,
+                allow_input_switch: false,
             });
         }
         defs
@@ -526,7 +588,15 @@ impl Display {
     // --- Batched DDC/CI ---
 
     pub fn open_ddc(&self) -> Option<DdcSession> {
-        DdcSession::open(&self.gdi_name)
+        let delay_ms = self
+            .def
+            .as_ref()
+            .map(|d| d.ddc_delay_ms.clamp(0, 250))
+            .unwrap_or(50);
+        DdcSession::open_with_delay(
+            &self.gdi_name,
+            std::time::Duration::from_millis(delay_ms.into()),
+        )
     }
 
     pub fn scan_all_vcp(&self) -> BTreeMap<u8, (u32, u32)> {
@@ -537,6 +607,9 @@ impl Display {
         for c in 0u8..=255 {
             if let Some(v) = sess.read_vcp(c) {
                 res.insert(c, v);
+            }
+            if c < 255 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
         res
@@ -557,10 +630,17 @@ impl Display {
 /// RAII wrapper around a physical monitor handle so multiple DDC reads/writes share one handle.
 pub struct DdcSession {
     monitors: Vec<PHYSICAL_MONITOR>,
+    delay: std::time::Duration,
+    max_cache: std::cell::RefCell<BTreeMap<u8, u32>>,
 }
 
 impl DdcSession {
+    #[allow(dead_code)]
     pub fn open(gdi_name: &str) -> Option<Self> {
+        Self::open_with_delay(gdi_name, std::time::Duration::from_millis(50))
+    }
+
+    pub fn open_with_delay(gdi_name: &str, delay: std::time::Duration) -> Option<Self> {
         let hmon = find_hmonitor(gdi_name)?;
         unsafe {
             let mut count = 0u32;
@@ -570,7 +650,11 @@ impl DdcSession {
             }
             let mut monitors = vec![PHYSICAL_MONITOR::default(); count as usize];
             GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors).ok()?;
-            Some(Self { monitors })
+            Some(Self {
+                monitors,
+                delay,
+                max_cache: std::cell::RefCell::new(BTreeMap::new()),
+            })
         }
     }
 
@@ -581,26 +665,66 @@ impl DdcSession {
         let ok =
             unsafe { GetVCPFeatureAndVCPFeatureReply(h, code, None, &mut cur, Some(&mut max)) };
         if ok != 0 {
+            if max > 0 {
+                self.max_cache.borrow_mut().insert(code, max);
+            }
             Some((cur, max))
         } else {
             None
         }
     }
 
+    /// Writes a whitelisted VCP code, clamping `value` to the monitor's reported max (if known).
     pub fn write_vcp(&self, code: u8, value: u32) -> Result<(), String> {
         if !WRITABLE_VCP.contains(&code) {
             return Err(format!("code 0x{:02X} is blocked", code));
+        }
+        let max_known = {
+            let cached = self.max_cache.borrow().get(&code).copied();
+            cached.or_else(|| self.read_vcp(code).map(|(_, m)| m))
+        };
+        let clamped = match max_known {
+            Some(m) if m > 0 => value.min(m),
+            _ => value,
+        };
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
         }
         let h = self
             .monitors
             .first()
             .ok_or_else(|| "no physical monitor".to_string())?
             .hPhysicalMonitor;
-        let ok = unsafe { SetVCPFeature(h, code, value) };
+        let ok = unsafe { SetVCPFeature(h, code, clamped) };
         if ok != 0 {
             Ok(())
         } else {
-            Err(format!("DDC 0x{:02X}={value} failed", code))
+            Err(format!("DDC 0x{:02X}={clamped} failed", code))
+        }
+    }
+
+    /// Opt-in MCCS 2.2a Input Source switch (`0x60`). Refused unless `allow_input_switch` is `true`
+    /// and `code` is in `ALLOWED_INPUT_SOURCES` (never writes `0xD6` power-off).
+    pub fn set_input_source(&self, code: u8, allow_input_switch: bool) -> Result<(), String> {
+        if !allow_input_switch {
+            return Err("input switching (0x60) is disabled; enable AllowInputSwitch first".into());
+        }
+        if input_source_label(code).is_none() {
+            return Err(format!("input source 0x{code:02X} is not in the allowlist"));
+        }
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        let h = self
+            .monitors
+            .first()
+            .ok_or_else(|| "no physical monitor".to_string())?
+            .hPhysicalMonitor;
+        let ok = unsafe { SetVCPFeature(h, 0x60, u32::from(code)) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(format!("Input switch 0x60=0x{code:02X} failed"))
         }
     }
 }
@@ -682,9 +806,16 @@ pub fn monitor_logical_bounds(gdi_name: &str) -> Option<(f32, f32, f32, f32)> {
     }
 }
 
-/// Parses hex VCP code like `"0x10"` or `"10"`.
+/// Parses hex VCP code like `"0x10"` or `"10"`. Rejects double prefixes and signs.
 pub fn parse_hex_u8(s: &str) -> Result<u8, String> {
-    let clean = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let trimmed = s.trim();
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid VCP code: {s}"));
+    }
     u8::from_str_radix(clean, 16).map_err(|_| format!("invalid VCP code: {s}"))
 }
 
@@ -766,8 +897,8 @@ pub fn extract_edid_id(device_path: &str) -> Option<String> {
     }
 }
 
-/// Reads the monitor's EDID chromaticity coordinates (bytes 25..34) from Windows Registry.
-pub fn read_edid_primaries(device_path: &str) -> Option<Primaries> {
+/// Reads the raw EDID binary blob from Windows Registry (`REG_BINARY` verified).
+pub fn read_edid_raw(device_path: &str) -> Option<Vec<u8>> {
     let parts: Vec<&str> = device_path.split('#').collect();
     if parts.len() < 3 {
         return None;
@@ -776,8 +907,8 @@ pub fn read_edid_primaries(device_path: &str) -> Option<Primaries> {
         "SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{}\\{}\\Device Parameters",
         parts[1], parts[2]
     );
-    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
-    let val_w: Vec<u16> = "EDID\0".encode_utf16().collect();
+    let subkey_w = wide_z(&subkey);
+    let val_w = wide_z("EDID");
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
@@ -802,50 +933,48 @@ pub fn read_edid_primaries(device_path: &str) -> Option<Primaries> {
             Some(&mut len),
         )
         .is_ok();
-        let mut buf = vec![0u8; len as usize];
-        let read_ok = ok
-            && len >= 35
-            && RegQueryValueExW(
+        let read_ok = if ok
+            && kind == windows::Win32::System::Registry::REG_BINARY
+            && (35..=4096).contains(&len)
+        {
+            let mut alloc = vec![0u8; len as usize];
+            let res = RegQueryValueExW(
                 hkey,
                 PCWSTR(val_w.as_ptr()),
                 None,
                 Some(&mut kind),
-                Some(buf.as_mut_ptr()),
+                Some(alloc.as_mut_ptr()),
                 Some(&mut len),
             )
-            .is_ok();
+            .is_ok()
+                && kind == windows::Win32::System::Registry::REG_BINARY
+                && (35..=4096).contains(&len)
+                && (len as usize) <= alloc.len();
+            if res {
+                alloc.truncate(len as usize);
+                Some(alloc)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let _ = RegCloseKey(hkey);
-        if !read_ok {
-            return None;
-        }
-        parse_edid_chromaticity(&buf)
+        read_ok
     }
 }
 
-/// Decodes 10-bit CIE 1931 xy primaries + white point from EDID 1.x bytes 25..35.
-pub fn parse_edid_chromaticity(edid: &[u8]) -> Option<Primaries> {
-    if edid.len() < 35 {
-        return None;
-    }
-    let rg_low = edid[25] as u32;
-    let bw_low = edid[26] as u32;
-    let coord = |msb: u8, lsb_bits: u32| -> f64 {
-        (((msb as u32) << 2) | (lsb_bits & 0x3)) as f64 / 1024.0
-    };
-    let p = Primaries {
-        rx: coord(edid[27], rg_low >> 6),
-        ry: coord(edid[28], rg_low >> 4),
-        gx: coord(edid[29], rg_low >> 2),
-        gy: coord(edid[30], rg_low),
-        bx: coord(edid[31], bw_low >> 6),
-        by: coord(edid[32], bw_low >> 4),
-        wx: coord(edid[33], bw_low >> 2),
-        wy: coord(edid[34], bw_low),
-    };
-    if p.is_valid() {
-        Some(p)
-    } else {
-        None
+/// Reads the monitor's EDID chromaticity coordinates (bytes 25..34) from Windows Registry.
+pub fn read_edid_primaries(device_path: &str) -> Option<Primaries> {
+    let buf = read_edid_raw(device_path)?;
+    crate::edid::parse_edid(&buf).primaries
+}
+
+/// Parses anonymized EDID 1.4 + CTA-861.3 HDR metadata (no serial numbers).
+pub fn read_edid_info(device_path: &str) -> crate::edid::EdidInfo {
+    match read_edid_raw(device_path) {
+        Some(buf) => crate::edid::parse_edid(&buf),
+        None => crate::edid::parse_edid(&[]),
     }
 }
 
@@ -930,5 +1059,56 @@ mod color_mode_tests {
         assert!(!decode_adv_color_v1(0b0010, 8).is_hdr());
         // Unreadable must report hdr_or_unknown = true
         assert!(DisplayColorMode::Unreadable.is_hdr_or_unknown());
+    }
+
+    #[test]
+    fn ddc_backoff_escalates_and_resets() {
+        let mut b = DdcBackoff::default();
+        let t0 = std::time::Instant::now();
+        assert!(b.allow(t0));
+        assert_eq!(b.record_failure(t0), 5);
+        assert!(!b.allow(t0 + std::time::Duration::from_secs(4)));
+        assert!(b.allow(t0 + std::time::Duration::from_secs(5)));
+        assert_eq!(b.record_failure(t0), 15);
+        assert_eq!(b.record_failure(t0), 60);
+        assert_eq!(b.record_failure(t0), 300);
+        assert_eq!(b.record_failure(t0), 300);
+        b.record_success();
+        assert!(b.allow(t0));
+        assert_eq!(b.remaining_secs(t0), 0);
+    }
+
+    #[test]
+    fn input_source_allowlist_blocks_power_off_and_unknown_codes() {
+        assert!(!WRITABLE_VCP.contains(&0x60));
+        assert!(!WRITABLE_VCP.contains(&0xD6));
+        assert_eq!(input_source_label(0x0F), Some("DisplayPort-1"));
+        assert_eq!(input_source_label(0x11), Some("HDMI-1"));
+        assert_eq!(input_source_label(0x1B), Some("USB-C / DP Alt"));
+        assert_eq!(input_source_label(0xD6), None);
+        assert_eq!(input_source_label(0x00), None);
+    }
+
+    #[test]
+    fn parse_hex_u8_rejects_double_prefix_and_signs() {
+        assert_eq!(parse_hex_u8("0x10"), Ok(0x10));
+        assert_eq!(parse_hex_u8("0X1B"), Ok(0x1B));
+        assert_eq!(parse_hex_u8("0f"), Ok(0x0F));
+        assert!(parse_hex_u8("0x0x10").is_err());
+        assert!(parse_hex_u8("+10").is_err());
+        assert!(parse_hex_u8("-10").is_err());
+        assert!(parse_hex_u8("").is_err());
+    }
+
+    #[test]
+    fn ddc_backoff_remaining_secs_is_zero_at_boundary() {
+        let mut b = DdcBackoff::default();
+        let t0 = std::time::Instant::now();
+        b.record_failure(t0);
+        assert_eq!(b.remaining_secs(t0 + std::time::Duration::from_secs(5)), 0);
+        assert_eq!(
+            b.remaining_secs(t0 + std::time::Duration::from_millis(4500)),
+            1
+        );
     }
 }

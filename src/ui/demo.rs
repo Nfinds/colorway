@@ -127,6 +127,10 @@ fn monitor(key: &str, name: &str, six_axis: bool) -> MonitorDef {
         primaries: None,
         six_axis,
         mode_signatures: Vec::new(),
+        ddc_delay_ms: 50,
+        brightness_min: 0,
+        brightness_max: 100,
+        allow_input_switch: false,
     }
 }
 
@@ -177,6 +181,7 @@ impl DemoBackend {
                 reason: "rule “game.exe” matched game.exe".into(),
             }),
             held_by: (scene == "default").then(|| "game.exe".into()),
+            paused_remaining_secs: None,
         };
         let differences = if scene == "diff" {
             vec![

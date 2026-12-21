@@ -120,6 +120,7 @@ fn describe(tool: &Tool) -> Value {
             let kind = match p.kind {
                 Kind::Text => "string",
                 Kind::Flag => "boolean",
+                Kind::Integer => "integer",
             };
             let schema = json!({"type": kind, "description": p.about});
             (p.name.to_string(), schema)
@@ -174,6 +175,7 @@ fn run(
             let displays = tray(ipc::STATUS_NEUTRAL)?;
             Ok(format!("{}\n\n{displays}", json!(snap)))
         }
+        Request::DisplayInfo => tray("display-info"),
         Request::Profiles => {
             let snap = snapshot(tray)?;
             let list = json!({"active_profile": snap.active_profile, "profiles": snap.profiles});
@@ -266,9 +268,11 @@ mod tests {
             names,
             [
                 "get_status",
+                "get_display_info",
                 "list_profiles",
                 "apply_profile",
                 "set_auto_switch",
+                "pause_auto",
                 "assign_app",
                 "remove_assignment"
             ]
@@ -277,7 +281,11 @@ mod tests {
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         }
         assert_eq!(
-            tools[4]["inputSchema"]["required"],
+            tools[5]["inputSchema"]["properties"]["minutes"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            tools[6]["inputSchema"]["required"],
             json!(["app", "profile"])
         );
         assert_eq!(replies[3]["result"]["protocolVersion"], "2025-11-25");
@@ -329,6 +337,26 @@ mod tests {
         );
         assert_eq!(replies[0]["result"]["content"][0]["text"], "Done.");
         assert_eq!(replies[0]["result"]["isError"], Value::Null);
+
+        let (replies, sent) = session(&call_tool("pause_auto", json!({"minutes": 30})), ok);
+        assert_eq!(
+            Action::from_command(&sent[0]),
+            Some(Ok(Action::PauseAuto { minutes: 30 }))
+        );
+        assert_eq!(replies[0]["result"]["isError"], Value::Null);
+
+        let (replies, sent) = session(&call_tool("pause_auto", json!({"minutes": 481})), ok);
+        assert!(sent.is_empty());
+        assert_eq!(replies[0]["result"]["isError"], true);
+
+        let (replies, sent) = session(&call_tool("get_display_info", json!({})), |cmd| {
+            Ok(format!("[{{\"cmd\":\"{cmd}\"}}]"))
+        });
+        assert_eq!(sent, ["display-info"]);
+        assert!(replies[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("display-info"));
     }
 
     #[test]

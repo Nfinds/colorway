@@ -368,6 +368,17 @@ impl App {
             return;
         }
         self.state_strip(ui);
+        if self
+            .monitors
+            .iter()
+            .all(|m| matches!(m.gpu, crate::engine::GpuColor::Unreadable(_)))
+        {
+            ui.add_space(6.0);
+            widgets::caption(
+                ui,
+                "GPU color (NVAPI) is unavailable on these displays. HDR, ACM, ICC profiles and DDC/CI brightness still work.",
+            );
+        }
         for index in 0..self.monitors.len() {
             ui.add_space(8.0);
             self.display_panel(ui, index);
