@@ -132,10 +132,12 @@ pub fn match_signature(
     signatures
         .iter()
         .find(|s| {
-            s.codes.iter().all(|(key, &want)| {
-                parse_hex_u8(key)
-                    .is_ok_and(|code| *seen.entry(code).or_insert_with(|| read(code)) == Some(want))
-            })
+            !s.codes.is_empty()
+                && s.codes.iter().all(|(key, &want)| {
+                    parse_hex_u8(key).is_ok_and(|code| {
+                        *seen.entry(code).or_insert_with(|| read(code)) == Some(want)
+                    })
+                })
         })
         .map_or_else(|| "unknown".to_string(), |s| s.name.clone())
 }
@@ -143,6 +145,15 @@ pub fn match_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_signature_never_matches() {
+        let sigs = [ModeSignature {
+            name: "Creator".into(),
+            codes: BTreeMap::new(),
+        }];
+        assert_eq!(match_signature(&sigs, |_| Some(1)), "unknown");
+    }
 
     fn scan(values: &[(u8, u32)]) -> Scan {
         values.iter().map(|&(c, v)| (c, (v, 255))).collect()

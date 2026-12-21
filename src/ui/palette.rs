@@ -398,6 +398,9 @@ impl App {
             Run::Shared(Action::SetAuto { on }) => self.set_auto(on),
             Run::Shared(action) => {
                 self.go(DashboardTab::Auto);
+                if self.view != DashboardTab::Auto {
+                    return;
+                }
                 let change = match action {
                     Action::Assign { app, profile } => {
                         assign_change(&self.cfg, &app, &profile, Place::LastApp)
@@ -412,18 +415,28 @@ impl App {
                 self.change_assignment(change);
             }
             Run::Reapply => {
-                if !matches!(self.view, DashboardTab::Overview | DashboardTab::Tools) {
-                    self.go(DashboardTab::Overview);
+                if self.unsaved() {
+                    self.ask(Pending::Reapply("window"));
+                } else {
+                    if !matches!(self.view, DashboardTab::Overview | DashboardTab::Tools) {
+                        self.go(DashboardTab::Overview);
+                    }
+                    self.reapply_active("window");
                 }
-                self.reapply_active("window");
             }
             Run::CheckDisplays => {
                 self.go(DashboardTab::Overview);
-                self.check_again();
+                if self.view == DashboardTab::Overview {
+                    self.check_again();
+                }
             }
             Run::FixDifferences => {
-                self.go(DashboardTab::Overview);
-                self.reapply_active("window fix");
+                if self.unsaved() {
+                    self.ask(Pending::Reapply("window fix"));
+                } else {
+                    self.go(DashboardTab::Overview);
+                    self.reapply_active("window fix");
+                }
             }
             Run::TestRule => self.go_and_focus(DashboardTab::Auto, Focus::RuleTest),
             Run::PauseAuto(mins) => self.pause_auto(mins),
@@ -438,8 +451,10 @@ impl App {
             }
             Run::TestJellyfin => {
                 self.go(DashboardTab::Auto);
-                self.automation.message = "Testing connection…".into();
-                self.spawn(|backend| Event::JellyfinTested(backend.jellyfin_test()));
+                if self.view == DashboardTab::Auto {
+                    self.automation.message = "Testing connection…".into();
+                    self.spawn(|backend| Event::JellyfinTested(backend.jellyfin_test()));
+                }
             }
             Run::OpenInLab(id) => self.open_in_lab(&id),
             Run::TestPattern(gdi_name) => self.backend.test_pattern(&gdi_name),
@@ -468,24 +483,36 @@ impl App {
             }
             Run::Reset => {
                 self.go(DashboardTab::Lab);
-                self.reset_preset();
+                if self.view == DashboardTab::Lab && !self.lab.dirty {
+                    self.reset_preset();
+                } else if self.lab.dirty {
+                    self.lab.status = super::model::LabStatus::note(
+                        "Save or discard edits before resetting the preset.",
+                    );
+                }
             }
             Run::Compare => self.go_and_focus(DashboardTab::Lab, Focus::Compare),
             Run::Go(view) => self.go(view),
             Run::Autostart(on) => {
                 self.go(DashboardTab::Tools);
-                self.set_autostart(on);
+                if self.view == DashboardTab::Tools {
+                    self.set_autostart(on);
+                }
             }
             Run::Reload => self.reload_configuration(),
             Run::Open(file) => self.backend.open(file),
             Run::RefreshLog => {
                 self.go(DashboardTab::Tools);
-                self.refresh_log();
+                if self.view == DashboardTab::Tools {
+                    self.refresh_log();
+                }
             }
             Run::LearnScan => self.go_and_focus(DashboardTab::Tools, Focus::LearnScan),
             Run::CopyMcp => {
                 self.go(DashboardTab::Tools);
-                self.copy_mcp(ctx, Copied::Command);
+                if self.view == DashboardTab::Tools {
+                    self.copy_mcp(ctx, Copied::Command);
+                }
             }
             Run::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
@@ -520,7 +547,8 @@ impl App {
                 ui.painter()
                     .rect_filled(rect, 0.0, t.bg.gamma_multiply(0.7));
                 let top = egui::pos2(screen.center().x - width / 2.0, screen.top() + 72.0);
-                let space = Rect::from_min_size(top, Vec2::new(width, screen.height() - 80.0));
+                let space =
+                    Rect::from_min_size(top, Vec2::new(width, (screen.height() - 80.0).max(0.0)));
                 let boxed = ui
                     .allocate_new_ui(UiBuilder::new().max_rect(space), |ui| {
                         egui::Frame::none()

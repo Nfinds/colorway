@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
@@ -628,6 +629,20 @@ fn short(s: &str) -> String {
     }
 }
 
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
 /// Checks in a SINGLE EnumWindows pass whether any matching client process has a visible,
 /// non-minimized, titled window on `target_gdi`. Zero system-wide process snapshots!
 fn client_visible_on_monitor(clients: &[String], target_gdi: &str) -> bool {
@@ -641,7 +656,7 @@ fn client_visible_on_monitor(clients: &[String], target_gdi: &str) -> bool {
     }
     unsafe extern "system" fn enum_cb(hwnd: HWND, data: LPARAM) -> BOOL {
         let ctx = &mut *(data.0 as *mut Ctx<'_>);
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || is_cloaked(hwnd) {
             return BOOL(1);
         }
         if GetWindowTextLengthW(hwnd) == 0 {
@@ -706,7 +721,10 @@ fn process_image_path(pid: u32) -> String {
 fn open_window_title(window: isize, pid: u32, target_gdi: &str) -> Option<String> {
     let hwnd = HWND(window as *mut _);
     unsafe {
-        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+        if !IsWindow(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_cloaked(hwnd)
         {
             return None;
         }

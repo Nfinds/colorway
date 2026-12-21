@@ -142,15 +142,15 @@ pub fn mul_vec(a: &Mat3, v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-pub fn inverse(m: &Mat3) -> Mat3 {
+pub fn try_inverse(m: &Mat3) -> Option<Mat3> {
     let (a, b, c) = (m[0][0], m[0][1], m[0][2]);
     let (d, e, f) = (m[1][0], m[1][1], m[1][2]);
     let (g, h, i) = (m[2][0], m[2][1], m[2][2]);
     let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-    if det.abs() < 1e-15 {
-        return IDENTITY;
+    if !det.is_finite() || det.abs() < 1e-9 {
+        return None;
     }
-    [
+    let inv = [
         [
             (e * i - f * h) / det,
             (c * h - b * i) / det,
@@ -166,32 +166,52 @@ pub fn inverse(m: &Mat3) -> Mat3 {
             (b * g - a * h) / det,
             (a * e - b * d) / det,
         ],
-    ]
+    ];
+    inv.iter().flatten().all(|v| v.is_finite()).then_some(inv)
 }
 
-fn xyz(x: f64, y: f64) -> [f64; 3] {
-    [x / y, 1.0, (1.0 - x - y) / y]
-}
-
-/// Lindbloom RGB -> CIE XYZ matrix for the given primaries and white point.
-pub fn rgb_to_xyz(p: Primaries) -> Mat3 {
-    let r = xyz(p.rx, p.ry);
-    let g = xyz(p.gx, p.gy);
-    let b = xyz(p.bx, p.by);
-    let w = xyz(p.wx, p.wy);
+fn try_rgb_to_xyz(p: Primaries) -> Option<Mat3> {
+    let r = xyz(p.rx, p.ry)?;
+    let g = xyz(p.gx, p.gy)?;
+    let b = xyz(p.bx, p.by)?;
+    let w = xyz(p.wx, p.wy)?;
     let mut m = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
-    let s = mul_vec(&inverse(&m), w);
+    let inv = try_inverse(&m)?;
+    let s = mul_vec(&inv, w);
+    if !s.iter().all(|&c| c.is_finite() && c > 0.0) {
+        return None;
+    }
     for row in &mut m {
         for j in 0..3 {
             row[j] *= s[j];
         }
     }
-    m
+    m.iter().flatten().all(|v| v.is_finite()).then_some(m)
+}
+
+fn xyz(x: f64, y: f64) -> Option<[f64; 3]> {
+    if !x.is_finite() || !y.is_finite() || y <= 1e-6 {
+        return None;
+    }
+    let v = [x / y, 1.0, (1.0 - x - y) / y];
+    v.iter().all(|c| c.is_finite()).then_some(v)
 }
 
 /// Linear RGB in space `from` -> linear RGB in space `to`.
+#[cfg(test)]
 pub fn rgb_to_rgb(from: Primaries, to: Primaries) -> Mat3 {
-    mul(&inverse(&rgb_to_xyz(to)), &rgb_to_xyz(from))
+    let (Some(src), Some(dst)) = (try_rgb_to_xyz(from), try_rgb_to_xyz(to)) else {
+        return IDENTITY;
+    };
+    let Some(dst_inv) = try_inverse(&dst) else {
+        return IDENTITY;
+    };
+    let m = mul(&dst_inv, &src);
+    if m.iter().flatten().all(|v| v.is_finite()) {
+        m
+    } else {
+        IDENTITY
+    }
 }
 
 fn lerp(a: &Mat3, b: &Mat3, t: f64) -> Mat3 {
@@ -256,15 +276,28 @@ pub fn white_balance(warmth: f64, tint: f64) -> Mat3 {
 /// for manual correction. Implausible primaries, where D65 needs less than half
 /// of a channel or a negative amount, fall back to no conversion.
 pub fn gamut_to_native(native: Primaries) -> Mat3 {
-    let mut m = rgb_to_rgb(Primaries::SRGB, native);
-    if m.iter().any(|row| row.iter().sum::<f64>() < 0.5) {
+    let (Some(src), Some(dst)) = (try_rgb_to_xyz(Primaries::SRGB), try_rgb_to_xyz(native)) else {
+        return IDENTITY;
+    };
+    let Some(dst_inv) = try_inverse(&dst) else {
+        return IDENTITY;
+    };
+    let mut m = mul(&dst_inv, &src);
+    if !m.iter().flatten().all(|v| v.is_finite() && v.abs() <= 4.0) {
         return IDENTITY;
     }
     for row in &mut m {
         let sum: f64 = row.iter().sum();
+        if !sum.is_finite() || sum < 0.5 {
+            return IDENTITY;
+        }
         row.iter_mut().for_each(|c| *c /= sum);
     }
-    m
+    if m.iter().flatten().all(|v| v.is_finite()) {
+        m
+    } else {
+        IDENTITY
+    }
 }
 
 fn finite_clamp(v: f64, default: f64, lo: f64, hi: f64) -> f64 {
@@ -366,6 +399,16 @@ pub fn format_matrix(m: &Mat3) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degenerate_and_collinear_primaries_fall_back_to_identity() {
+        let collinear = Primaries::new(0.2, 0.2, 0.4, 0.4, 0.6, 0.6);
+        let nan_p = Primaries::new(f64::NAN, 0.3, 0.2, 0.7, 0.1, 0.05);
+        let near = Primaries::new(0.011, 0.011, 0.012, 0.012 + 1e-12, 0.98, 0.98);
+        for p in [collinear, nan_p, near] {
+            assert_eq!(gamut_to_native(p), IDENTITY);
+        }
+    }
 
     #[test]
     fn gamut_endpoints_and_white_preservation() {

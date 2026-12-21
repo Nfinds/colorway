@@ -25,21 +25,23 @@ pub const AUTO_HOTKEY: &str = "Ctrl+Alt+F12";
 /// The program icon, scaled once for the screen.
 pub fn brand_icon(ui: &mut Ui) {
     const SIZE: f32 = 24.0;
-    let id = egui::Id::new("brand-icon");
+    let side = (SIZE * ui.ctx().pixels_per_point()).round().max(16.0) as u32;
+    let id = egui::Id::new(("brand-icon", side));
     let known = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id));
     let texture = known.or_else(|| {
         let bytes = include_bytes!("../../assets/icon-256.png");
         let image = image::load_from_memory(bytes).ok()?.to_rgba8();
-        let side = (SIZE * ui.ctx().pixels_per_point()).round().max(16.0) as u32;
         let small =
             image::imageops::resize(&image, side, side, image::imageops::FilterType::Lanczos3);
         let color = egui::ColorImage::from_rgba_unmultiplied(
             [side as usize, side as usize],
             small.as_raw(),
         );
-        let texture = ui
-            .ctx()
-            .load_texture("brand-icon", color, egui::TextureOptions::LINEAR);
+        let texture = ui.ctx().load_texture(
+            format!("brand-icon-{side}"),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
         ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
         Some(texture)
     });

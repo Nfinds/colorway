@@ -144,7 +144,10 @@ impl App {
 
     pub fn show_live(&self) {
         if let Some(m) = self.lab_monitor() {
-            let _ = self.preview.send((m.id.clone(), self.lab.work.clone()));
+            let gen = self.current_preview_gen();
+            let _ = self
+                .preview
+                .send((gen, m.id.clone(), self.lab.work.clone()));
         }
     }
 
@@ -161,6 +164,7 @@ impl App {
             self.ask(Pending::Display(id.to_string()));
             return;
         }
+        self.bump_preview_gen();
         self.lab.display = Some(id.to_string());
         self.sync_lab();
     }
@@ -184,6 +188,7 @@ impl App {
     pub fn save_preset(&mut self, name: &str) {
         let name = name.trim().to_string();
         if name.is_empty() {
+            self.lab.status = LabStatus::note("Enter a preset name first.");
             return;
         }
         let mut copy = self.lab.work.clone();
@@ -206,6 +211,8 @@ impl App {
             .log(&format!("Color Lab: preset \"{name}\" saved"));
         self.lab.work = copy;
         self.lab.dirty = false;
+        self.lab.live_at = None;
+        self.lab.pending = None;
         self.lab.editor = Editor::Closed;
         self.lab.status = LabStatus::note(format!("Saved preset “{name}”."));
     }
@@ -214,7 +221,20 @@ impl App {
         let new_name = new_name.trim().to_string();
         let old = self.lab.work.name.clone();
         self.lab.editor = Editor::Closed;
-        if new_name.is_empty() || new_name == old {
+        if new_name.is_empty() {
+            self.lab.status = LabStatus::note("Enter a new preset name.");
+            return;
+        }
+        if new_name == old {
+            return;
+        }
+        let collision =
+            self.cfg.color_presets.iter().any(|p| {
+                p.name.eq_ignore_ascii_case(&new_name) && !p.name.eq_ignore_ascii_case(&old)
+            });
+        if collision {
+            self.lab.status =
+                LabStatus::note(format!("A preset named “{new_name}” already exists."));
             return;
         }
         let stored = self
@@ -236,7 +256,10 @@ impl App {
             }
             for profile in &mut cfg.profiles {
                 for s in profile.settings.values_mut() {
-                    if s.color_preset.as_deref() == Some(old.as_str()) {
+                    if s.color_preset
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&old))
+                    {
                         s.color_preset = Some(new_name.clone());
                     }
                 }
@@ -257,7 +280,10 @@ impl App {
         if model::preset_in_use(&self.cfg, &name) {
             return;
         }
-        if let Err(e) = self.save(|cfg| cfg.color_presets.retain(|p| p.name != name)) {
+        if let Err(e) = self.save(|cfg| {
+            cfg.color_presets
+                .retain(|p| !p.name.eq_ignore_ascii_case(&name));
+        }) {
             self.lab.status = LabStatus::note(e);
             return;
         }
@@ -267,6 +293,8 @@ impl App {
             .first()
             .map_or_else(|| PRESET_NATURAL.to_string(), |p| p.name.clone());
         self.lab.dirty = false;
+        self.lab.live_at = None;
+        self.lab.pending = None;
         self.use_preset(&fallback);
         self.lab.status = LabStatus::note(format!("Deleted preset “{name}”."));
     }
@@ -691,7 +719,9 @@ impl App {
             let mut neutral = model::neutral_preset("sRGB comparison");
             neutral.brightness_percent = None;
             if let Some(m) = self.lab_monitor() {
-                let _ = self.preview.send((m.id.clone(), neutral));
+                let _ = self
+                    .preview
+                    .send((self.current_preview_gen(), m.id.clone(), neutral));
             }
         } else {
             self.show_live();

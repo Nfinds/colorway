@@ -104,7 +104,7 @@ pub fn process_user_sid_string(pid: u32) -> Option<String> {
         if needed == 0 {
             return None;
         }
-        let mut buf = vec![0u8; needed as usize];
+        let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
         if GetTokenInformation(
             token.0,
             TokenUser,
@@ -125,6 +125,51 @@ pub fn process_user_sid_string(pid: u32) -> Option<String> {
         let _ = LocalFree(HLOCAL(sid_ptr.0 as *mut c_void));
         (!s.is_empty()).then_some(s)
     }
+}
+
+/// Overwrites sensitive bytes in place so they are not left on the heap after drop.
+pub fn zero_bytes(bytes: &mut [u8]) {
+    for b in bytes {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Overwrites a `String`'s entire backing buffer (including spare capacity) before clearing it.
+pub fn zero_string(s: &mut String) {
+    // SAFETY: writing zero bytes preserves valid UTF-8 (`\0`) on initialized bytes,
+    // and zeroing spare capacity only touches allocated memory owned by `s`.
+    unsafe {
+        let len = s.capacity();
+        let ptr = s.as_mut_vec().as_mut_ptr();
+        for i in 0..len {
+            std::ptr::write_volatile(ptr.add(i), 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+/// Escapes ASCII control characters and BiDi override characters for safe logging/display.
+pub fn escape_control_chars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+                ) =>
+            {
+                out.push_str(&format!("\\u{{{:04X}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Returns `true` when `pid` runs under the same Windows user SID as this process.

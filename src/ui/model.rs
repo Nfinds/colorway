@@ -378,9 +378,11 @@ pub fn neutral_preset(name: &str) -> ColorPreset {
 /// A profile that still names the preset keeps it from being deleted.
 pub fn preset_in_use(cfg: &AppConfig, name: &str) -> bool {
     cfg.profiles.iter().any(|p| {
-        p.settings
-            .values()
-            .any(|s| s.color_preset.as_deref() == Some(name))
+        p.settings.values().any(|s| {
+            s.color_preset
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(name))
+        })
     })
 }
 

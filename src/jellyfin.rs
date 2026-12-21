@@ -3,21 +3,26 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 use crate::config::JellyfinConfig;
 use crate::dpapi;
 
 const MAX_CACHE_ENTRIES: usize = 512;
+const MAX_SESSIONS_SCANNED: usize = 256;
+const MAX_ITEM_LOOKUPS_PER_POLL: usize = 10;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct Playing {
@@ -78,7 +83,7 @@ pub struct JellyfinWatch {
     running: AtomicBool,
     local_ips: HashSet<String>,
     range_cache: Mutex<HashMap<String, (String, bool)>>,
-    http_session: Mutex<Option<usize>>,
+    http_session: Mutex<Option<(usize, bool)>>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -152,7 +157,7 @@ impl JellyfinWatch {
         if let Some(handle) = self.worker.lock().ok().and_then(|mut w| w.take()) {
             let _ = handle.join();
         }
-        if let Some(ptr) = self.http_session.lock().ok().and_then(|mut s| s.take()) {
+        if let Some((ptr, _)) = self.http_session.lock().ok().and_then(|mut s| s.take()) {
             unsafe {
                 let _ = WinHttpCloseHandle(ptr as *mut std::ffi::c_void);
             }
@@ -200,7 +205,7 @@ impl JellyfinWatch {
             .filter(|s| !s.is_empty())
             .and_then(dpapi::unprotect);
 
-        let Some(key) = key else {
+        let Some(mut key) = key else {
             if let Ok(mut s) = self.shared.lock() {
                 s.current = None;
                 s.status = Status::offline("no API key entered");
@@ -208,66 +213,72 @@ impl JellyfinWatch {
             return Ok(());
         };
 
-        let body = http_get(
-            Some(&self.http_session),
-            &cfg.url,
-            "/Sessions?activeWithinSeconds=120",
-            &key,
-        )?;
-        let sessions: Value =
-            serde_json::from_str(&body).map_err(|e| format!("invalid JSON response: {e}"))?;
+        let result = (|| -> Result<(), String> {
+            let body = http_get(
+                Some(&self.http_session),
+                &cfg.url,
+                "/Sessions?activeWithinSeconds=120",
+                &key,
+                Some(&self.stop.0),
+            )?;
+            let sessions: Value =
+                serde_json::from_str(&body).map_err(|e| format!("invalid JSON response: {e}"))?;
 
-        let mut found: Option<Playing> = None;
-        if let Some(arr) = sessions.as_array() {
-            for s in arr {
-                let Some(item) = s.get("NowPlayingItem").filter(|v| v.is_object()) else {
-                    continue;
-                };
-                if let Some(mt) = item.get("MediaType").and_then(|v| v.as_str()) {
-                    if mt != "Video" {
+            let mut found: Option<Playing> = None;
+            let mut item_lookups = 0usize;
+            if let Some(arr) = sessions.as_array() {
+                for s in arr.iter().take(MAX_SESSIONS_SCANNED) {
+                    let Some(item) = s.get("NowPlayingItem").filter(|v| v.is_object()) else {
+                        continue;
+                    };
+                    if let Some(mt) = item.get("MediaType").and_then(|v| v.as_str()) {
+                        if mt != "Video" {
+                            continue;
+                        }
+                    }
+                    let ep = s
+                        .get("RemoteEndPoint")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !self.is_local(ep) {
                         continue;
                     }
-                }
-                let ep = s
-                    .get("RemoteEndPoint")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if !self.is_local(ep) {
-                    continue;
-                }
 
-                let id = item.get("Id").and_then(|v| v.as_str());
-                let (range, hdr) = self.video_range(&cfg, &key, item, id)?;
-                let item_name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("");
-                let title = match item.get("SeriesName").and_then(|v| v.as_str()) {
-                    Some(series) => format!("{series} – {item_name}"),
-                    None => item_name.to_string(),
-                };
-                let client = s
-                    .get("Client")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                found = Some(Playing {
-                    title,
-                    range,
-                    hdr,
-                    client,
-                });
-                if hdr {
-                    break;
+                    let id = item.get("Id").and_then(|v| v.as_str());
+                    let (range, hdr) = self.video_range(&cfg, &key, item, id, &mut item_lookups)?;
+                    let item_name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("");
+                    let title = match item.get("SeriesName").and_then(|v| v.as_str()) {
+                        Some(series) => format!("{series} – {item_name}"),
+                        None => item_name.to_string(),
+                    };
+                    let client = s
+                        .get("Client")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    found = Some(Playing {
+                        title,
+                        range,
+                        hdr,
+                        client,
+                    });
+                    if hdr {
+                        break;
+                    }
                 }
             }
-        }
 
-        if let Ok(mut s) = self.shared.lock() {
-            s.status = Status::online(match &found {
-                None => "connected, nothing playing on this PC".to_string(),
-                Some(p) => format!("playing: {} ({}) in {}", p.title, p.range, p.client),
-            });
-            s.current = found;
-        }
-        Ok(())
+            if let Ok(mut s) = self.shared.lock() {
+                s.status = Status::online(match &found {
+                    None => "connected, nothing playing on this PC".to_string(),
+                    Some(p) => format!("playing: {} ({}) in {}", p.title, p.range, p.client),
+                });
+                s.current = found;
+            }
+            Ok(())
+        })();
+        crate::winutil::zero_string(&mut key);
+        result
     }
 
     fn is_local(&self, endpoint: &str) -> bool {
@@ -281,6 +292,7 @@ impl JellyfinWatch {
         key: &str,
         item: &Value,
         id: Option<&str>,
+        item_lookups: &mut usize,
     ) -> Result<(String, bool), String> {
         if let Some(item_id) = id {
             if let Ok(cache) = self.range_cache.lock() {
@@ -294,12 +306,17 @@ impl JellyfinWatch {
         let streams = if let Some(arr) = item.get("MediaStreams").and_then(|v| v.as_array()) {
             Some(arr)
         } else if let Some(item_id) = id {
+            if *item_lookups >= MAX_ITEM_LOOKUPS_PER_POLL {
+                return Ok(("unknown".to_string(), false));
+            }
+            *item_lookups += 1;
             let encoded = percent_encode_query(item_id);
             let body = http_get(
                 Some(&self.http_session),
                 &cfg.url,
                 &format!("/Items?ids={encoded}&fields=MediaStreams&enableImages=false"),
                 key,
+                Some(&self.stop.0),
             )?;
             extra_doc = serde_json::from_str(&body).ok();
             extra_doc
@@ -386,25 +403,118 @@ fn percent_encode_query(raw: &str) -> String {
     out
 }
 
+impl Drop for JellyfinWatch {
+    fn drop(&mut self) {
+        if let Some((ptr, _)) = self.http_session.lock().ok().and_then(|mut s| s.take()) {
+            unsafe {
+                let _ = WinHttpCloseHandle(ptr as *mut std::ffi::c_void);
+            }
+        }
+    }
+}
+
 fn validate_api_key(api_key: &str) -> Result<(), String> {
-    if api_key
-        .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == b'"' || b < 0x20)
+    if api_key.is_empty()
+        || api_key
+            .bytes()
+            .any(|b| !(0x21..=0x7E).contains(&b) || b == b'"')
     {
         return Err("API key contains invalid header characters".into());
     }
     Ok(())
 }
 
-/// Native WinHTTP GET request (zero async/TLS crate bloat, 3 s timeout, 4 MiB body cap).
+pub fn is_loopback_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if clean == "localhost" {
+        return true;
+    }
+    clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Validates a Jellyfin base URL: only `http`/`https`, no query/fragment/userinfo/control chars,
+/// and `https://` is required for non-loopback hosts so API keys never traverse the LAN in cleartext.
+pub fn validate_base_url(base_url: &str) -> Result<bool, String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err("Jellyfin URL must not be empty.".into());
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x21 || b == 0x7F || matches!(b, b'?' | b'#' | b'\\'))
+    {
+        return Err(
+            "Jellyfin URL must not contain spaces, control chars, backslashes, query or fragment."
+                .into(),
+        );
+    }
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| "Jellyfin URL must start with http:// or https://.".to_string())?;
+    let is_https = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return Err("Jellyfin URL must use http:// or https://.".into());
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Jellyfin URL must not contain embedded credentials or an empty host.".into());
+    }
+    let (host, port_opt) = if let Some(after) = authority.strip_prefix('[') {
+        let Some((ip, tail)) = after.split_once(']') else {
+            return Err("Invalid IPv6 host in Jellyfin URL (missing ']').".into());
+        };
+        if tail.is_empty() {
+            (ip, None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (ip, Some(p))
+        } else {
+            return Err("Invalid IPv6 authority in Jellyfin URL.".into());
+        }
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return Err("Jellyfin URL must contain a host.".into());
+    }
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+        {
+            return Err("Invalid port in Jellyfin URL.".into());
+        }
+    }
+    let loopback = is_loopback_host(host);
+    if !is_https && !loopback {
+        return Err(
+            "Non-local Jellyfin servers must use https:// so the API key is never sent in cleartext."
+                .into(),
+        );
+    }
+    Ok(loopback)
+}
+
+/// Native WinHTTP GET request (redirects disabled, 5 s total deadline, 4 MiB body cap).
 fn http_get(
-    session_cache: Option<&Mutex<Option<usize>>>,
+    session_cache: Option<&Mutex<Option<(usize, bool)>>>,
     base_url: &str,
     path: &str,
     api_key: &str,
+    stop: Option<&Mutex<bool>>,
 ) -> Result<String, String> {
     validate_api_key(api_key)?;
-    let full = format!("{}{}", base_url.trim_end_matches('/'), path);
+    let loopback = validate_base_url(base_url)?;
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let full = format!("{}{}", base_url.trim().trim_end_matches('/'), path);
     let url_w: Vec<u16> = full.encode_utf16().chain(Some(0)).collect();
 
     let mut host_buf = [0u16; 256];
@@ -421,17 +531,44 @@ fn http_get(
     unsafe {
         WinHttpCrackUrl(&url_w[..url_w.len() - 1], 0, &mut comps)
             .map_err(|e| format!("Invalid URL: {e}"))?;
+        if comps.nScheme.0 != 1 && comps.nScheme.0 != 2 {
+            return Err("Only http and https URLs are allowed".into());
+        }
+        let access_type = if loopback {
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        } else {
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        };
 
         let _temp_session;
         let h_session_raw = if let Some(cache) = session_cache {
             let mut slot = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = *slot {
-                existing as *mut std::ffi::c_void
+            if let Some((existing, cached_loopback)) = *slot {
+                if cached_loopback == loopback {
+                    existing as *mut std::ffi::c_void
+                } else {
+                    let _ = WinHttpCloseHandle(existing as *mut std::ffi::c_void);
+                    *slot = None;
+                    let ua: Vec<u16> = "Colorway/1.0\0".encode_utf16().collect();
+                    let h = WinHttpOpen(
+                        PCWSTR(ua.as_ptr()),
+                        access_type,
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        0,
+                    );
+                    if h.is_null() {
+                        return Err("WinHttpOpen failed".into());
+                    }
+                    let _ = WinHttpSetTimeouts(h, 2000, 2000, 3000, 3000);
+                    *slot = Some((h as usize, loopback));
+                    h
+                }
             } else {
                 let ua: Vec<u16> = "Colorway/1.0\0".encode_utf16().collect();
                 let h = WinHttpOpen(
                     PCWSTR(ua.as_ptr()),
-                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    access_type,
                     PCWSTR::null(),
                     PCWSTR::null(),
                     0,
@@ -440,14 +577,14 @@ fn http_get(
                     return Err("WinHttpOpen failed".into());
                 }
                 let _ = WinHttpSetTimeouts(h, 2000, 2000, 3000, 3000);
-                *slot = Some(h as usize);
+                *slot = Some((h as usize, loopback));
                 h
             }
         } else {
             let ua: Vec<u16> = "Colorway/1.0\0".encode_utf16().collect();
             let h = WinHttpOpen(
                 PCWSTR(ua.as_ptr()),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                access_type,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 0,
@@ -489,11 +626,25 @@ fn http_get(
         if h_req.0.is_null() {
             return Err("WinHttpOpenRequest failed".into());
         }
+        // Never follow redirects (prevents forwarding Authorization header cross-origin / SSRF).
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+        WinHttpSetOption(
+            Some(h_req.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redirect_policy),
+        )
+        .map_err(|e| format!("failed to disable HTTP redirects ({e})"))?;
 
-        let auth = format!("Authorization: MediaBrowser Token=\"{api_key}\"\r\n");
-        let auth_w: Vec<u16> = auth.encode_utf16().collect();
-        WinHttpSendRequest(h_req.0, Some(&auth_w), None, 0, 0, 0)
-            .map_err(|e| format!("server not reachable ({e})"))?;
+        let mut auth = format!("Authorization: MediaBrowser Token=\"{api_key}\"\r\n");
+        let mut auth_w: Vec<u16> = auth.encode_utf16().collect();
+        let send_res = WinHttpSendRequest(h_req.0, Some(&auth_w), None, 0, 0, 0)
+            .map_err(|e| format!("server not reachable ({e})"));
+        crate::winutil::zero_string(&mut auth);
+        for u in &mut auth_w {
+            std::ptr::write_volatile(u, 0);
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        send_res?;
         WinHttpReceiveResponse(h_req.0, std::ptr::null_mut())
             .map_err(|e| format!("no response ({e})"))?;
 
@@ -511,12 +662,21 @@ fn http_get(
         if status_code == 401 {
             return Err("key rejected (401)".into());
         }
+        if (300..400).contains(&status_code) {
+            return Err(format!("refusing HTTP redirect ({status_code})"));
+        }
         if !(200..300).contains(&status_code) {
             return Err(format!("HTTP {status_code}"));
         }
 
         let mut body = Vec::new();
         loop {
+            if Instant::now() >= deadline {
+                return Err("server response timed out".into());
+            }
+            if stop.is_some_and(|m| m.lock().is_ok_and(|g| *g)) {
+                return Err("stopped".into());
+            }
             let mut avail = 0u32;
             if WinHttpQueryDataAvailable(h_req.0, &mut avail).is_err() || avail == 0 {
                 break;
@@ -541,6 +701,26 @@ fn http_get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_url_and_api_key_validation_blocks_cleartext_and_bad_chars() {
+        assert_eq!(validate_base_url("http://127.0.0.1:8096"), Ok(true));
+        assert_eq!(validate_base_url("http://localhost:8096"), Ok(true));
+        assert_eq!(validate_base_url("http://[::1]:8096"), Ok(true));
+        assert_eq!(validate_base_url("https://jellyfin.lan:8920"), Ok(false));
+        assert!(validate_base_url("http://jellyfin.lan:8096").is_err());
+        assert!(validate_base_url("ftp://127.0.0.1:8096").is_err());
+        assert!(validate_base_url("https://user:pass@jellyfin.lan").is_err());
+        assert!(validate_base_url("https://jellyfin.lan?x=1").is_err());
+        assert!(validate_base_url("http://[::1]evil.com:8096").is_err());
+        assert!(validate_base_url("http://[::1:8096").is_err());
+        assert!(validate_base_url("http://127.0.0.1:8096\\path").is_err());
+        assert!(validate_base_url("http://127.0.0.1:abc").is_err());
+        assert!(validate_api_key("valid-key_123").is_ok());
+        assert!(validate_api_key("bad\r\nkey").is_err());
+        assert!(validate_api_key("bad\x7fkey").is_err());
+        assert!(validate_api_key("bad key").is_err());
+    }
 
     #[test]
     fn the_connection_state_survives_the_pipe() {

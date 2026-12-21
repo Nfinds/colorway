@@ -258,40 +258,49 @@ impl AutoConfig {
 
 impl AutoRule {
     pub fn matches(&self, exe: &str, path: &str, title: &str) -> bool {
-        if self.processes.is_empty()
-            && self.title_contains.is_empty()
-            && self.path_contains.is_empty()
-        {
-            return false;
-        }
-        if self
-            .exclude_processes
+        let procs: Vec<&str> = self
+            .processes
             .iter()
-            .any(|x| x.eq_ignore_ascii_case(exe))
-        {
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let titles: Vec<String> = self
+            .title_contains
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let paths: Vec<String> = self
+            .path_contains
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if procs.is_empty() && titles.is_empty() && paths.is_empty() {
             return false;
         }
-        if !self.processes.is_empty() && !self.processes.iter().any(|x| x.eq_ignore_ascii_case(exe))
-        {
-            return false;
-        }
-        if !self.title_contains.is_empty() {
-            let t_low = title.to_lowercase();
-            if !self
-                .title_contains
+        if !exe.is_empty()
+            && self
+                .exclude_processes
                 .iter()
-                .any(|x| t_low.contains(&x.to_lowercase()))
-            {
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .any(|x| x.eq_ignore_ascii_case(exe))
+        {
+            return false;
+        }
+        if !procs.is_empty() && !procs.iter().any(|x| x.eq_ignore_ascii_case(exe)) {
+            return false;
+        }
+        if !titles.is_empty() {
+            let t_low = title.to_lowercase();
+            if !titles.iter().any(|x| t_low.contains(x.as_str())) {
                 return false;
             }
         }
-        if !self.path_contains.is_empty() {
+        if !paths.is_empty() {
             let p_low = path.to_lowercase();
-            if !self
-                .path_contains
-                .iter()
-                .any(|x| p_low.contains(&x.to_lowercase()))
-            {
+            if !paths.iter().any(|x| p_low.contains(x.as_str())) {
                 return false;
             }
         }
@@ -729,12 +738,22 @@ impl AppPaths {
     /// Reads config.json, creating or migrating it if needed. `Err` means that an existing
     /// file could not be used: it stays as it is, and the message says why.
     pub fn load_config(&self, discovered_monitors: Vec<MonitorDef>) -> Result<AppConfig, String> {
-        let bytes = match fs::read(self.config()) {
+        let bytes = match read_bounded(&self.config(), MAX_CONFIG_BYTES) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let def = AppConfig::default_with_monitors(discovered_monitors);
-                let _ = with_file_lock(&self.config(), || self.save_config(&def));
-                return Ok(def);
+                return with_file_lock(&self.config(), || {
+                    match read_bounded(&self.config(), MAX_CONFIG_BYTES) {
+                        Ok(existing) => parse_json::<AppConfig>(&existing),
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            self.save_config(&def)?;
+                            Ok(def.clone())
+                        }
+                        Err(err) => Err(format!(
+                            "config.json cannot be read and stays unchanged: {err}"
+                        )),
+                    }
+                });
             }
             Err(e) => {
                 return Err(format!(
@@ -761,15 +780,29 @@ impl AppPaths {
             // Backup older config version before migrating
             self.backup(&format!("config.v{}", cfg.version), &bytes)
                 .map_err(|why| format!("config.json stays unchanged. {why}"))?;
-            let cfg = if cfg.version == 4 {
+            let mut migrated = if cfg.version == 4 {
                 let mut cfg = cfg;
                 migrate_v4(&mut cfg);
                 cfg
             } else {
                 AppConfig::default_with_monitors(discovered_monitors)
             };
-            let _ = with_file_lock(&self.config(), || self.save_config(&cfg));
-            cfg
+            match with_file_lock(&self.config(), || {
+                // Re-read inside lock so a concurrent migration or save is never clobbered.
+                if let Ok(now_bytes) = read_bounded(&self.config(), MAX_CONFIG_BYTES) {
+                    if let Ok(now_cfg) = parse_json::<AppConfig>(&now_bytes) {
+                        if now_cfg.version >= CURRENT_VERSION {
+                            return Ok(now_cfg);
+                        }
+                    }
+                }
+                self.save_config(&migrated)?;
+                Ok(migrated.clone())
+            }) {
+                Ok(actual) => migrated = actual,
+                Err(e) => log_msg(&format!("config.json migration was not saved: {e}")),
+            }
+            migrated
         };
         if cfg.color_presets.is_empty() {
             cfg.color_presets = default_presets();
@@ -787,10 +820,27 @@ impl AppPaths {
         }
         cfg.rename_german_defaults();
         cfg.english_names = true;
-        if let Err(e) = with_file_lock(&self.config(), || self.save_config(&cfg)) {
-            log_msg(&format!("config.json was not updated: {e}"));
+        match with_file_lock(&self.config(), || {
+            if let Ok(now_bytes) = read_bounded(&self.config(), MAX_CONFIG_BYTES) {
+                if let Ok(mut now_cfg) = parse_json::<AppConfig>(&now_bytes) {
+                    if now_cfg.english_names {
+                        return Ok(now_cfg);
+                    }
+                    now_cfg.rename_german_defaults();
+                    now_cfg.english_names = true;
+                    self.save_config(&now_cfg)?;
+                    return Ok(now_cfg);
+                }
+            }
+            self.save_config(&cfg)?;
+            Ok(cfg.clone())
+        }) {
+            Ok(saved) => saved,
+            Err(e) => {
+                log_msg(&format!("config.json was not updated: {e}"));
+                cfg
+            }
         }
-        cfg
     }
 
     /// Lets state.json follow a renamed profile. Only a readable state file is touched, so
@@ -819,7 +869,7 @@ impl AppPaths {
     /// `Err` means that there is one that cannot be used as it is, so nothing may be
     /// written over it; `load_config` is the one that migrates and copies.
     pub fn current_config(&self) -> Result<Option<AppConfig>, String> {
-        let bytes = match retry(|| fs::read(self.config())) {
+        let bytes = match retry(|| read_bounded(&self.config(), MAX_CONFIG_BYTES)) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => {
@@ -870,7 +920,7 @@ impl AppPaths {
         path: &Path,
         stem: &str,
     ) -> Result<Option<(T, Vec<u8>)>, String> {
-        match fs::read(path) {
+        match read_bounded(path, MAX_CONFIG_BYTES) {
             Ok(old) => match parse_json::<T>(&old) {
                 Ok(parsed) => Ok(Some((parsed, old))),
                 Err(e) => {
@@ -903,7 +953,9 @@ impl AppPaths {
                     return Ok(name);
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    if fs::read(&path).is_ok_and(|old| old == bytes) {
+                    if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64)
+                        && read_bounded(&path, MAX_CONFIG_BYTES).is_ok_and(|old| old == bytes)
+                    {
                         return Ok(name);
                     }
                 }
@@ -918,7 +970,7 @@ impl AppPaths {
     }
 
     pub fn read_state(&self) -> Option<AppState> {
-        parse_json(&fs::read(self.state()).ok()?).ok()
+        parse_json(&read_bounded(&self.state(), MAX_CONFIG_BYTES).ok()?).ok()
     }
 
     /// Daemon and dashboard share state.json: apply `change` to the file's current content,
@@ -930,7 +982,7 @@ impl AppPaths {
     ) -> Result<(), String> {
         let state_path = self.state();
         with_file_lock(&state_path, || {
-            let read = retry(|| fs::read(&state_path));
+            let read = retry(|| read_bounded(&state_path, MAX_CONFIG_BYTES));
             if let Some(current) = read.as_ref().ok().and_then(|b| parse_json(b).ok()) {
                 *st = current;
             }
@@ -1013,10 +1065,12 @@ fn retry<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
 /// Uses bounded retries with `LOCKFILE_FAIL_IMMEDIATELY` and fails closed if the lock cannot
 /// be obtained so callers never run read-modify-write unlocked.
 pub fn with_file_lock<T>(path: &Path, op: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+        LockFileEx, UnlockFileEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
     };
     use windows::Win32::System::IO::OVERLAPPED;
 
@@ -1029,8 +1083,18 @@ pub fn with_file_lock<T>(path: &Path, op: impl FnOnce() -> Result<T, String>) ->
         .truncate(false)
         .read(true)
         .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(&lock_path)
         .map_err(|e| format!("open lock {lock_path:?}: {e}"))?;
+    {
+        use std::os::windows::fs::MetadataExt;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat lock {lock_path:?}: {e}"))?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(format!("refusing symlink lock file {lock_path:?}"));
+        }
+    }
     let handle = HANDLE(file.as_raw_handle());
     let mut acquired = false;
     let mut last_err = String::new();
@@ -1065,21 +1129,72 @@ pub fn with_file_lock<T>(path: &Path, op: impl FnOnce() -> Result<T, String>) ->
     res
 }
 
-/// Replaces `path` as a whole. On failure the old file stays.
+const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn read_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let f = fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} byte limit"),
+        ));
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    f.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} byte limit"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Replaces `path` as a whole using an unpredictable `create_new` temp file (anti-symlink/race).
+/// On failure the old file stays.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    // Daemon, dashboard and command line write at the same time: one temp file each.
     static SEQUENCE: AtomicU32 = AtomicU32::new(0);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+    let (mut tmp, mut file) = (PathBuf::new(), None);
+    let mut last_err = String::new();
+    for _ in 0..8 {
+        let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let salt = (ts as u64)
+            ^ ((std::process::id() as u64) << 32)
+            ^ (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let candidate = path.with_extension(format!("{salt:016x}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp = candidate;
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+            }
+            Err(e) => return Err(format!("create {candidate:?}: {e}")),
+        }
+    }
+    let Some(mut f) = file else {
+        return Err(format!("could not create temp file: {last_err}"));
+    };
     let write_res = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()
     })();
+    drop(f);
     let result = write_res
         .map_err(|e| format!("write {tmp:?}: {e}"))
         .and_then(|()| {
@@ -1110,7 +1225,8 @@ pub fn log_msg(msg: &str) {
         }
     }
     let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-    let line = format!("{ts}  {msg}\r\n");
+    let safe = crate::winutil::escape_control_chars(msg);
+    let line = format!("{ts}  {safe}\r\n");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());
     }
@@ -1119,6 +1235,20 @@ pub fn log_msg(msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_rule_elements_do_not_match_everything() {
+        let r = AutoRule {
+            name: "empty".into(),
+            profile: PROFILE_DESKTOP.into(),
+            processes: vec!["".into()],
+            title_contains: vec!["   ".into()],
+            path_contains: vec!["".into()],
+            ..Default::default()
+        };
+        assert!(!r.matches("", "C:\\Windows\\System32\\foo.exe", "Anything"));
+        assert!(!r.matches("app.exe", "C:\\app.exe", "Window"));
+    }
 
     #[test]
     fn parses_legacy_v5_json_ignoring_deprecated_fields() {

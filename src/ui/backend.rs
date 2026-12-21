@@ -85,6 +85,14 @@ pub trait Backend: Send + Sync {
     fn safe_reset(&self) -> Report;
     /// Reads all DDC codes. `None` if the display is not connected (any more).
     fn scan(&self, id: &str) -> Option<Scan>;
+    fn scan_cancelable(
+        &self,
+        id: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<Scan> {
+        let _ = cancel;
+        self.scan(id)
+    }
     /// Appends a learn scan to the scan notes: the text and whether it was written.
     fn write_scan_notes(
         &self,
@@ -267,7 +275,7 @@ impl Backend for RealBackend {
     }
 
     fn preview(&self, id: &str, preset: &ColorPreset) -> LabStatus {
-        let Some(d) = self.display(id) else {
+        let Some(d) = self.connected(id) else {
             return LabStatus::note("The display was disconnected.");
         };
         if d.read_color().is_hdr_or_unknown() {
@@ -286,20 +294,37 @@ impl Backend for RealBackend {
     }
 
     fn set_brightness(&self, id: &str, percent: i32) {
-        let Some(d) = self.display(id) else { return };
-        let Some(session) = d.open_ddc() else { return };
+        let Some(d) = self.connected(id) else { return };
+        if d.read_color().is_hdr_or_unknown() {
+            return;
+        }
+        let mkey = d
+            .def
+            .as_ref()
+            .map(|def| def.key.as_str())
+            .unwrap_or(&d.gdi_name);
+        if !self.engine.ddc_backoff_allow(mkey) {
+            return;
+        }
+        let Some(session) = d.open_ddc() else {
+            self.engine.ddc_record_failure(mkey);
+            return;
+        };
         let (lo, hi) = Engine::brightness_bounds(&d);
         let clamped = percent.clamp(lo, hi);
         if let Some((_, max)) = session.read_vcp(0x10) {
             if max > 0 {
                 let want = (f64::from(max) * f64::from(clamped) / 100.0).round();
                 if session.write_vcp(0x10, want as u32).is_ok() {
+                    self.engine.ddc_record_success(mkey);
                     if let Some(def) = d.def.as_ref() {
                         self.engine.remember_sdr_brightness(&def.key, clamped);
                     }
+                    return;
                 }
             }
         }
+        self.engine.ddc_record_failure(mkey);
     }
 
     fn set_input_source(&self, id: &str, code: u8) -> Result<(), String> {
@@ -344,7 +369,18 @@ impl Backend for RealBackend {
     }
 
     fn scan(&self, id: &str) -> Option<Scan> {
-        let scan = self.connected(id)?.scan_all_vcp();
+        self.scan_cancelable(id, None)
+    }
+
+    fn scan_cancelable(
+        &self,
+        id: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<Scan> {
+        let scan = self.connected(id)?.scan_all_vcp_cancelable(cancel);
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
         // A display that was unplugged during the scan answers with a part or nothing.
         self.connected(id)?;
         Some(scan)
@@ -416,7 +452,16 @@ impl Backend for RealBackend {
     }
 
     fn read_log(&self) -> Option<String> {
-        std::fs::read_to_string(self.engine.paths.log()).ok()
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_TAIL: u64 = 128 * 1024;
+        let mut f = std::fs::File::open(self.engine.paths.log()).ok()?;
+        let len = f.metadata().ok()?.len();
+        if len > MAX_TAIL {
+            f.seek(SeekFrom::Start(len - MAX_TAIL)).ok()?;
+        }
+        let mut buf = Vec::with_capacity(len.min(MAX_TAIL) as usize);
+        f.take(MAX_TAIL).read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
     fn driver_version(&self) -> Option<String> {

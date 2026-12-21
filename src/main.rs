@@ -50,30 +50,57 @@ fn main() {
     let mut args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
-        if raw_args[i] == "--config-dir" && i + 1 < raw_args.len() {
-            config_dir = Some(PathBuf::from(&raw_args[i + 1]));
+        let need_val = |flag: &str, idx: usize| -> String {
+            if idx + 1 >= raw_args.len() {
+                eprintln!("Missing value for {flag}");
+                std::process::exit(2);
+            }
+            raw_args[idx + 1].clone()
+        };
+        if raw_args[i] == "--config-dir" {
+            config_dir = Some(PathBuf::from(need_val("--config-dir", i)));
             i += 2;
-        } else if raw_args[i] == "--out" && i + 1 < raw_args.len() {
-            out_file = Some(PathBuf::from(&raw_args[i + 1]));
+        } else if raw_args[i] == "--out" {
+            out_file = Some(PathBuf::from(need_val("--out", i)));
             i += 2;
         } else if raw_args[i] == "--json" {
             json_out = true;
             i += 1;
-        } else if raw_args[i] == "--screenshot" && i + 1 < raw_args.len() {
-            window.screenshot = Some(PathBuf::from(&raw_args[i + 1]));
+        } else if raw_args[i] == "--screenshot" {
+            window.screenshot = Some(PathBuf::from(need_val("--screenshot", i)));
             i += 2;
-        } else if raw_args[i] == "--theme" && i + 1 < raw_args.len() {
-            window.theme = ui::parse_theme(&raw_args[i + 1]);
+        } else if raw_args[i] == "--theme" {
+            let val = need_val("--theme", i);
+            window.theme = ui::parse_theme(&val);
             i += 2;
-        } else if raw_args[i] == "--scroll" && i + 1 < raw_args.len() {
-            window.scroll = raw_args[i + 1].parse().ok();
-            i += 2;
-        } else if raw_args[i] == "--size" && i + 1 < raw_args.len() {
-            if let Some((w, h)) = raw_args[i + 1].split_once('x') {
-                if let (Ok(wf), Ok(hf)) = (w.parse::<f32>(), h.parse::<f32>()) {
-                    window.size = Some((wf, hf));
+        } else if raw_args[i] == "--scroll" {
+            let val = need_val("--scroll", i);
+            match val.parse::<f32>() {
+                Ok(s) if s.is_finite() && (0.0..=1_000_000.0).contains(&s) => {
+                    window.scroll = Some(s);
+                }
+                _ => {
+                    eprintln!("Invalid --scroll value (expected 0..=1000000): {val}");
+                    std::process::exit(2);
                 }
             }
+            i += 2;
+        } else if raw_args[i] == "--size" {
+            let val = need_val("--size", i);
+            let parsed = val.split_once('x').and_then(|(w, h)| {
+                let wf = w.parse::<f32>().ok()?;
+                let hf = h.parse::<f32>().ok()?;
+                (wf.is_finite()
+                    && hf.is_finite()
+                    && (320.0..=16384.0).contains(&wf)
+                    && (320.0..=16384.0).contains(&hf))
+                .then_some((wf, hf))
+            });
+            let Some(size) = parsed else {
+                eprintln!("Invalid --size value (expected WxH in 320..=16384): {val}");
+                std::process::exit(2);
+            };
+            window.size = Some(size);
             i += 2;
         } else {
             args.push(raw_args[i].clone());
@@ -533,12 +560,15 @@ fn run_cli(
                     code = 2;
                 }
                 Some(p) => {
-                    let ch = engine.apply(&p, false, "command line").lines;
+                    let rep = engine.apply(&p, false, "command line");
                     let _ = ipc::send_command("reload");
-                    if ch.is_empty() {
+                    if rep.failed {
+                        code = 1;
+                    }
+                    if rep.lines.is_empty() {
                         out.push_str("No change needed.\n");
                     } else {
-                        out.push_str(&ch.join("\n"));
+                        out.push_str(&rep.lines.join("\n"));
                         out.push('\n');
                     }
                 }
@@ -584,12 +614,19 @@ fn run_cli(
                         if cmd == "--csc-off" {
                             let msg = match nvapi::disable(id) {
                                 Ok(()) => "turned off".into(),
-                                Err((_, e)) => e,
+                                Err((_, e)) => {
+                                    code = 1;
+                                    e
+                                }
                             };
                             out.push_str(&format!("  {msg}\n"));
                         } else if cmd == "--csc-test" {
                             let sat: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0.7);
-                            let secs: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(10);
+                            let secs: u64 = args
+                                .get(3)
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(10)
+                                .clamp(1, 300);
                             let gamut: f64 =
                                 args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0);
                             let adj = ColorAdjust {
@@ -601,7 +638,10 @@ fn run_cli(
                             out.push_str(&format!("  Matrix: {}\n", format_matrix(&m)));
                             let res = match nvapi::apply(id, &m, Some(&adj)) {
                                 Ok(()) => "set".into(),
-                                Err((_, e)) => e,
+                                Err((_, e)) => {
+                                    code = 1;
+                                    e
+                                }
                             };
                             out.push_str(&format!("  {res}\n"));
                             let (active_a, after) = nvapi::is_active(id);
@@ -609,7 +649,10 @@ fn run_cli(
                             thread::sleep(Duration::from_secs(secs));
                             let back = match nvapi::disable(id) {
                                 Ok(()) => "turned off".into(),
-                                Err((_, e)) => e,
+                                Err((_, e)) => {
+                                    code = 1;
+                                    e
+                                }
                             };
                             out.push_str(&format!("  restored: {back}\n"));
                         }
@@ -634,12 +677,15 @@ fn run_cli(
                 .and_then(|c| c.find_preset(preset_name).cloned());
             match (disp, preset) {
                 (Some(cd), Some(cp)) => {
-                    let r = engine.apply_preset(&cd, &cp, true, false).lines;
+                    let rep = engine.apply_preset(&cd, &cp, true, false);
                     let _ = ipc::send_command("reload");
-                    if r.is_empty() {
+                    if rep.failed {
+                        code = 1;
+                    }
+                    if rep.lines.is_empty() {
                         out.push_str("nothing changed\n");
                     } else {
-                        out.push_str(&r.join("\n"));
+                        out.push_str(&rep.lines.join("\n"));
                         out.push('\n');
                     }
                     if let Ok(cfg) = engine.config.read() {
@@ -684,14 +730,20 @@ fn run_cli(
                     code = 1;
                 }
             }
-            if let Err(e) = engine.update_state(|st| {
-                st.active_profile = None;
-                st.gpu_color.clear();
-            }) {
-                out.push_str(&format!("State reset failed: {e}\n"));
-                code = 1;
+            if code == 0 {
+                if let Err(e) = engine.update_state(|st| {
+                    st.active_profile = None;
+                }) {
+                    out.push_str(&format!("State reset failed: {e}\n"));
+                    code = 1;
+                } else {
+                    out.push_str("Active profile cleared (config.json unchanged).\n");
+                }
             } else {
-                out.push_str("Active profile cleared (config.json unchanged).\n");
+                out.push_str(
+                    "Active profile and remaining GPU color entries kept because at least one \
+                     display could not be reset.\n",
+                );
             }
             let _ = ipc::send_command("reload");
         }
@@ -746,7 +798,8 @@ fn emit_cli(out: &str, out_file: Option<&std::path::Path>, code: i32) -> i32 {
             return 1;
         }
     } else {
-        print!("{out}");
+        use std::io::Write;
+        let _ = std::io::stdout().write_all(out.as_bytes());
     }
     code
 }

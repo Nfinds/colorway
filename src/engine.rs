@@ -95,6 +95,7 @@ fn write_gpu_color(
 struct PresetOutcome {
     report: Report,
     csc_not_supported_line: Option<String>,
+    dither_failed_line: Option<String>,
     csc_attempted: bool,
     dither_checked: bool,
     other_failed: bool,
@@ -111,12 +112,17 @@ fn merge_post_hdr_retry(mut first: PresetOutcome, retry: PresetOutcome) -> Repor
     } else if first.csc_not_supported_line.is_some() {
         first.report.failed = true;
     }
+    if retry.dither_checked || retry.report.dither_problem.is_some() {
+        if retry.report.dither_problem.is_none() {
+            if let Some(stale) = first.dither_failed_line.take() {
+                first.report.lines.retain(|l| l != &stale);
+            }
+        }
+        first.report.dither_problem = retry.report.dither_problem;
+    }
     first.report.lines.extend(retry.report.lines);
     first.report.warnings.extend(retry.report.warnings);
     first.report.failed |= retry.report.failed;
-    if retry.dither_checked || retry.report.dither_problem.is_some() {
-        first.report.dither_problem = retry.report.dither_problem;
-    }
     first.report
 }
 
@@ -432,20 +438,38 @@ impl Engine {
             self.ddc_record_failure(mkey);
             return None;
         };
+        let mut any_ok = false;
+        let mut read_any = false;
         let mode = crate::modesig::match_signature(sigs, |code| {
-            sess.read_vcp(code).map(|(current, _)| current)
+            read_any = true;
+            let v = sess.read_vcp(code).map(|(current, _)| current);
+            if v.is_some() {
+                any_ok = true;
+            }
+            v
         });
-        self.ddc_record_success(mkey);
-        Some(mode)
+        if any_ok {
+            self.ddc_record_success(mkey);
+            Some(mode)
+        } else if read_any {
+            self.ddc_record_failure(mkey);
+            None
+        } else {
+            None
+        }
     }
 
     pub fn brightness_bounds(d: &Display) -> (i32, i32) {
         let Some(def) = d.def.as_ref() else {
             return (0, 100);
         };
-        let lo = def.brightness_min.clamp(0, 100);
-        let hi = def.brightness_max.clamp(lo, 100);
-        (lo, hi)
+        let a = def.brightness_min.clamp(0, 100);
+        let b = def.brightness_max.clamp(0, 100);
+        if a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        }
     }
 
     pub fn remember_sdr_brightness(&self, key: &str, pct: i32) {
@@ -592,6 +616,12 @@ impl Engine {
                     }
                 }
                 Err((rc, err)) => {
+                    // If a ResetThenWrite / -104 retry cleared CSC before set_csc failed,
+                    // keep state.gpu_color and last_applied honest.
+                    if matches!(nvapi::query_active(id), Ok((false, _))) {
+                        tracker.last_applied.remove(&id);
+                        self.note_loaded_color(monitor_key(d), None);
+                    }
                     let line = format!("{}: color \"{}\" ({err})", d.label(), p.name);
                     if rc == nvapi::NVAPI_NOT_SUPPORTED {
                         if soft_not_supported {
@@ -616,7 +646,11 @@ impl Engine {
             match nvapi::ensure_dither_8bit_temporal(id) {
                 Ok(Some(dm)) => out.report.done(format!("{}: {dm}", d.label())),
                 Ok(None) => {}
-                Err(e) => out.report.dithering_failed(format!("{}: {e}", d.label())),
+                Err(e) => {
+                    let line = format!("{}: {e}", d.label());
+                    out.dither_failed_line = Some(line.clone());
+                    out.report.dithering_failed(line);
+                }
             }
         }
 
@@ -975,12 +1009,9 @@ impl Engine {
                                             d.label()
                                         ));
                                     } else {
-                                        let line = format!("{}: DDC {k}={v}", d.label());
-                                        let res = sess.write_vcp(code, v);
-                                        if res.is_err() {
-                                            ddc_failed = true;
-                                        }
-                                        changes.written(line, res);
+                                        // Refuse unclamped blind DDC writes when current max is unreadable.
+                                        ddc_failed = true;
+                                        changes.fail(format!("{}: DDC {k} read failed", d.label()));
                                     }
                                 }
                             }
@@ -1246,29 +1277,37 @@ impl Engine {
                 continue;
             }
 
-            let action = gpu_action(
-                Some(&preset.adjust),
-                false,
-                self.loaded_color(&def.key).as_ref(),
-                None,
-                false,
-            );
-            match write_gpu_color(id, &m, &preset.adjust, action) {
-                Ok(()) => {
-                    self.note_loaded_color(&def.key, Some(&preset.adjust));
-                    if let Ok(mut t) = self.color_lock.lock() {
+            // Hold color_lock and re-check lab_active + HDR mode right before writing
+            // (DDC mode read above can stall for seconds while HDR/Color Lab toggled).
+            let write_outcome = {
+                let Ok(mut t) = self.color_lock.lock() else {
+                    continue;
+                };
+                if self.lab_active.load(Ordering::Acquire) || d.read_color().is_hdr_or_unknown() {
+                    continue;
+                }
+                let action = gpu_action(
+                    Some(&preset.adjust),
+                    false,
+                    self.loaded_color(&def.key).as_ref(),
+                    None,
+                    false,
+                );
+                let res = write_gpu_color(id, &m, &preset.adjust, action);
+                match res {
+                    Ok(()) => {
                         t.last_applied.insert(id, preset.adjust.clone());
                         t.watch_backoff.remove(&id);
+                        self.note_loaded_color(&def.key, Some(&preset.adjust));
+                        Ok(())
                     }
-                    if cfg.dither {
-                        let _ = nvapi::ensure_dither_8bit_temporal(id);
-                    }
-                    msgs.push(format!("{}: color \"{}\"", d.label(), preset.name));
-                }
-                Err((_rc, err)) => {
-                    let msg = format!("{}: color \"{}\" ({err})", d.label(), preset.name);
-                    let mut should_log = true;
-                    if let Ok(mut t) = self.color_lock.lock() {
+                    Err((rc, err)) => {
+                        if matches!(nvapi::query_active(id), Ok((false, _))) {
+                            t.last_applied.remove(&id);
+                            self.note_loaded_color(&def.key, None);
+                        }
+                        let msg = format!("{}: color \"{}\" ({err})", d.label(), preset.name);
+                        let mut should_log = true;
                         let entry = t.watch_backoff.entry(id).or_insert_with(|| BackoffState {
                             consecutive_errors: 0,
                             next_retry: now,
@@ -1287,7 +1326,22 @@ impl Engine {
                         } else {
                             entry.last_error_msg = msg.clone();
                         }
+                        let _ = rc;
+                        Err((msg, should_log))
                     }
+                }
+            };
+            match write_outcome {
+                Ok(()) => {
+                    if cfg.dither
+                        && !self.lab_active.load(Ordering::Acquire)
+                        && !d.read_color().is_hdr_or_unknown()
+                    {
+                        let _ = nvapi::ensure_dither_8bit_temporal(id);
+                    }
+                    msgs.push(format!("{}: color \"{}\"", d.label(), preset.name));
+                }
+                Err((msg, should_log)) => {
                     if should_log {
                         msgs.push(format!("{msg} (backing off)"));
                     }
@@ -1572,9 +1626,10 @@ impl Engine {
     ) -> (String, Result<(), String>) {
         let mut out = String::new();
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-        out.push_str(&format!(
-            "=== {ts}  {monitor}: \"{before}\" → \"{after}\"\n"
-        ));
+        let mon = crate::winutil::escape_control_chars(monitor);
+        let bef = crate::winutil::escape_control_chars(before);
+        let aft = crate::winutil::escape_control_chars(after);
+        out.push_str(&format!("=== {ts}  {mon}: \"{bef}\" → \"{aft}\"\n"));
         let mut n = 0usize;
         for code in 0u8..=255 {
             let va = a.get(&code);
@@ -1600,10 +1655,18 @@ impl Engine {
             b.len()
         ));
 
+        let learn_path = self.paths.learn_log();
+        if let Ok(meta) = std::fs::metadata(&learn_path) {
+            if meta.len() >= 1024 * 1024 {
+                let old = learn_path.with_file_name("learn-scans.old.txt");
+                let _ = std::fs::remove_file(&old);
+                let _ = std::fs::rename(&learn_path, old);
+            }
+        }
         let saved = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.paths.learn_log())
+            .open(learn_path)
             .and_then(|mut f| f.write_all(format!("{out}\n").as_bytes()))
             .map_err(|e| e.to_string());
         (out, saved)

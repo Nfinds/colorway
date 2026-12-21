@@ -129,10 +129,13 @@ impl App {
         let Some(target) = self.system.target.clone() else {
             return;
         };
+        self.scan_cancel
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let cancel = std::sync::Arc::clone(&self.scan_cancel);
         let ticket = self.system.learn.start(step);
         self.spawn(move |backend| Event::Scanned {
             ticket,
-            scan: backend.scan(&target.id),
+            scan: backend.scan_cancelable(&target.id, Some(cancel.as_ref())),
         });
     }
 
@@ -510,6 +513,11 @@ impl App {
                     );
                 });
                 widgets::caption(ui, "Do not change anything on the monitor.");
+                if Btn::new("Cancel scan").quiet().show(ui).clicked() {
+                    self.scan_cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.system.learn.restart();
+                }
             }
             Step::WaitChange => self.learn_wait_change(ui),
             Step::WaitReturn => self.learn_wait_return(ui),

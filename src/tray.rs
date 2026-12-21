@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 
 use windows::core::{w, PCWSTR};
@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW,
     PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE, SM_CXSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
     WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
@@ -134,20 +134,73 @@ enum WorkerJob {
     Shutdown,
 }
 
-fn coalesce_apply_jobs(first: WorkerJob, rx: &mpsc::Receiver<WorkerJob>) -> (WorkerJob, bool) {
-    let mut current = first;
-    let mut shutdown_after = false;
-    while matches!(current, WorkerJob::Apply { .. }) {
-        match rx.try_recv() {
-            Ok(next @ WorkerJob::Apply { .. }) => current = next,
-            Ok(WorkerJob::Shutdown) => {
-                shutdown_after = true;
-                break;
-            }
-            Ok(_) | Err(_) => break,
+#[derive(Default)]
+struct WorkerState {
+    pending_apply: Option<WorkerJob>,
+    consecutive_applies: u32,
+    color_watch: bool,
+    periodic: bool,
+    refresh_status: bool,
+    shutdown: bool,
+}
+
+#[derive(Clone)]
+struct WorkerTx(Arc<(Mutex<WorkerState>, Condvar)>);
+
+impl WorkerTx {
+    fn send(&self, job: WorkerJob) -> Result<(), ()> {
+        let (lock, cv) = &*self.0;
+        let mut st = lock.lock().map_err(|_| ())?;
+        if st.shutdown {
+            return Err(());
         }
+        match job {
+            apply @ WorkerJob::Apply { .. } => st.pending_apply = Some(apply),
+            WorkerJob::ColorWatch => st.color_watch = true,
+            WorkerJob::PeriodicCheck => st.periodic = true,
+            WorkerJob::RefreshStatus => st.refresh_status = true,
+            WorkerJob::Shutdown => {
+                st.shutdown = true;
+                st.pending_apply = None;
+                st.color_watch = false;
+                st.periodic = false;
+                st.refresh_status = false;
+            }
+        }
+        cv.notify_one();
+        Ok(())
     }
-    (current, shutdown_after)
+}
+
+fn next_worker_job(shared: &(Mutex<WorkerState>, Condvar)) -> Option<WorkerJob> {
+    let (lock, cv) = shared;
+    let mut st = lock.lock().ok()?;
+    loop {
+        if st.shutdown {
+            return None;
+        }
+        if st.pending_apply.is_some()
+            && !(st.consecutive_applies >= 3
+                && (st.periodic || st.color_watch || st.refresh_status))
+        {
+            st.consecutive_applies = st.consecutive_applies.saturating_add(1);
+            return st.pending_apply.take();
+        }
+        st.consecutive_applies = 0;
+        if st.periodic {
+            st.periodic = false;
+            return Some(WorkerJob::PeriodicCheck);
+        }
+        if st.color_watch {
+            st.color_watch = false;
+            return Some(WorkerJob::ColorWatch);
+        }
+        if st.refresh_status {
+            st.refresh_status = false;
+            return Some(WorkerJob::RefreshStatus);
+        }
+        st = cv.wait(st).ok()?;
+    }
 }
 
 fn refresh_caches(
@@ -175,16 +228,13 @@ fn spawn_apply_worker(
     status_cache: Arc<RwLock<String>>,
     displays_cache: Arc<RwLock<String>>,
     hwnd_raw: isize,
-) -> (mpsc::Sender<WorkerJob>, Option<thread::JoinHandle<()>>) {
-    let (tx, rx) = mpsc::channel::<WorkerJob>();
+) -> (WorkerTx, Option<thread::JoinHandle<()>>) {
+    let shared = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
+    let tx = WorkerTx(Arc::clone(&shared));
     let handle = thread::Builder::new()
         .name("apply-worker".into())
         .spawn(move || {
-            while let Ok(first) = rx.recv() {
-                if matches!(first, WorkerJob::Shutdown) {
-                    break;
-                }
-                let (job, shutdown_after) = coalesce_apply_jobs(first, &rx);
+            while let Some(job) = next_worker_job(&shared) {
                 match job {
                     WorkerJob::Apply {
                         profile,
@@ -249,9 +299,6 @@ fn spawn_apply_worker(
                     }
                     WorkerJob::Shutdown => break,
                 }
-                if shutdown_after {
-                    break;
-                }
             }
         })
         .ok();
@@ -266,7 +313,7 @@ struct TrayState {
     icon: OwnedIcon,
     registered_hotkeys: Vec<i32>,
     last_targets: String,
-    worker_tx: mpsc::Sender<WorkerJob>,
+    worker_tx: WorkerTx,
     worker_handle: Option<thread::JoinHandle<()>>,
     pending_balloons: Arc<Mutex<VecDeque<String>>>,
     pending_applies: Arc<Mutex<VecDeque<String>>>,
@@ -510,11 +557,12 @@ pub fn run(engine: Arc<Engine>, start_ui_tab: Option<&'static str>) {
                     .and_then(|c| c.find_profile(name).map(|p| p.name.clone()));
                 if let Some(profile) = known {
                     note_switch(&live_ipc, &profile, &SwitchReason::Window);
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_IPC_MANUAL, WPARAM(0), LPARAM(0));
+                    }
+                    return "ok".into();
                 }
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_IPC_MANUAL, WPARAM(0), LPARAM(0));
-                }
-                return "ok".into();
+                return format!("error: profile \"{name}\" not found");
             }
             if let Some(name) = cmd.strip_prefix("apply ") {
                 let target = name.trim();
@@ -527,6 +575,9 @@ pub fn run(engine: Arc<Engine>, start_ui_tab: Option<&'static str>) {
                     return format!("error: profile \"{target}\" not found");
                 };
                 if let Ok(mut queue) = apply_queue.lock() {
+                    if queue.len() >= 16 {
+                        return "error: busy".into();
+                    }
                     queue.push_back(profile_name);
                 }
                 unsafe {
@@ -632,7 +683,11 @@ fn snapshot_reply(engine: &Engine, live: &Mutex<Live>) -> String {
 /// An `action` command: checked and saved here, the rest is queued for the window thread,
 /// which alone applies profiles. `None` for other commands.
 fn action_reply(engine: &Engine, queue: &Mutex<Vec<Followup>>, cmd: &str) -> Option<String> {
-    let done = Action::from_command(cmd)?.and_then(|a| actions::perform(engine, &a));
+    let action = Action::from_command(cmd)?;
+    if queue.lock().is_ok_and(|q| q.len() >= 64) {
+        return Some("error: busy".into());
+    }
+    let done = action.and_then(|a| actions::perform(engine, &a));
     Some(match done {
         Ok((reply, followup)) => match queue.lock() {
             Ok(mut queue) => {
@@ -1342,7 +1397,10 @@ fn show_context_menu_safe(hwnd: HWND) {
                     CMD_UNASSIGN as usize,
                     "Remove assignment",
                 );
-                append(menu, MF_POPUP, sub.0 as usize, label);
+                let w = wide_z(label);
+                if AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr())).is_err() {
+                    let _ = DestroyMenu(sub);
+                }
             }
         }
         append(menu, MF_STRING, CMD_FIX_NOW as usize, "Check and fix now");
@@ -1378,14 +1436,17 @@ fn show_context_menu_safe(hwnd: HWND) {
             CMD_RELOAD as usize,
             "Reload configuration",
         );
-        append(menu, MF_POPUP, files.0 as usize, "Settings and files");
+        let fw = wide_z("Settings and files");
+        if AppendMenuW(menu, MF_POPUP, files.0 as usize, PCWSTR(fw.as_ptr())).is_err() {
+            let _ = DestroyMenu(files);
+        }
         separator(menu);
         append(menu, MF_STRING, CMD_EXIT as usize, "Exit");
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        TrackPopupMenu(
+        let picked = TrackPopupMenu(
             menu,
             TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
             pt.x,
@@ -1394,7 +1455,9 @@ fn show_context_menu_safe(hwnd: HWND) {
             hwnd,
             None,
         )
-        .0 as u32
+        .0 as u32;
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        picked
     };
 
     // Step 3: Handle chosen command cleanly
@@ -1857,6 +1920,15 @@ fn parse_vk(key: &str) -> Option<u32> {
 }
 
 fn spawn_self_ui(engine: &Engine, args: &[&str]) {
+    static LAST_SPAWN: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    let gate = LAST_SPAWN.get_or_init(|| Mutex::new(None));
+    if let Ok(mut last) = gate.lock() {
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(1000)) {
+            return;
+        }
+        *last = Some(now);
+    }
     if let Ok(exe) = std::env::current_exe() {
         let mut cmd = Command::new(exe);
         cmd.args(args);
@@ -1888,13 +1960,17 @@ pub fn open_file(path: &std::path::Path) {
 }
 
 fn target_signature(engine: &Engine) -> String {
-    let mut paths: Vec<String> = engine
+    let mut labels: Vec<String> = engine
         .displays()
         .into_iter()
-        .map(|d| d.device_path)
+        .map(|d| {
+            let id = crate::display::extract_edid_id(&d.device_path)
+                .unwrap_or_else(|| d.label().to_string());
+            format!("{id}:{}", d.target_id)
+        })
         .collect();
-    paths.sort();
-    paths.join(",")
+    labels.sort();
+    labels.join(",")
 }
 
 /// In menu text a single "&" underlines the next letter and is not shown itself.
@@ -2434,7 +2510,8 @@ mod tests {
     #[test]
     fn apply_worker_coalesces_to_last_profile_and_auto_hotkey_does_not_collide() {
         const { assert!(HOTKEY_AUTO_TOGGLE_ID > 1000) };
-        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
+        let tx = WorkerTx(Arc::clone(&shared));
         let make = |name: &str| WorkerJob::Apply {
             profile: ProfileDef {
                 name: name.into(),
@@ -2446,14 +2523,21 @@ mod tests {
             quiet_if_no_change: false,
             allow_in_lab: false,
         };
-        let first = make("A");
+        tx.send(make("A")).unwrap();
+        tx.send(WorkerJob::ColorWatch).unwrap();
         tx.send(make("B")).unwrap();
-        tx.send(make("C")).unwrap();
-        let (winner, shutdown_after) = coalesce_apply_jobs(first, &rx);
-        assert!(!shutdown_after);
-        match winner {
-            WorkerJob::Apply { profile, .. } => assert_eq!(profile.name, "C"),
-            _ => panic!("expected Apply"),
+        tx.send(WorkerJob::ColorWatch).unwrap();
+        match next_worker_job(&shared).unwrap() {
+            WorkerJob::Apply { profile, .. } => assert_eq!(profile.name, "B"),
+            _ => panic!("expected Apply(B)"),
         }
+        assert!(matches!(
+            next_worker_job(&shared),
+            Some(WorkerJob::ColorWatch)
+        ));
+        // Shutdown must discard queued Apply jobs immediately.
+        tx.send(make("C")).unwrap();
+        tx.send(WorkerJob::Shutdown).unwrap();
+        assert!(next_worker_job(&shared).is_none());
     }
 }

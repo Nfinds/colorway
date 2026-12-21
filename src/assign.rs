@@ -116,6 +116,8 @@ pub fn general_rule<'a>(
         .find(|r| !r.assigned && r.matches(exe, path, title))
 }
 
+const MAX_ASSIGNED_RULES: usize = 256;
+
 /// Gives `app` a profile, before all general rules. Returns the assignment it had before,
 /// for an undo. `Keep while running` stays as it was.
 pub fn assign(cfg: &mut AppConfig, app: &str, profile: &str) -> Result<Option<AutoRule>, String> {
@@ -128,6 +130,11 @@ pub fn assign(cfg: &mut AppConfig, app: &str, profile: &str) -> Result<Option<Au
     };
     let rules = &mut cfg.auto.rules;
     let at = rules.iter().position(|r| is_assignment_of(r, app));
+    if at.is_none() && rules.iter().filter(|r| r.assigned).count() >= MAX_ASSIGNED_RULES {
+        return Err(format!(
+            "Too many app assignments (limit {MAX_ASSIGNED_RULES}). Remove one first."
+        ));
+    }
     let previous = at.map(|i| rules[i].clone());
     let rule = AutoRule {
         name: app.to_string(),

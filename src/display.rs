@@ -406,26 +406,42 @@ impl Display {
     pub fn enumerate(cfg: Option<&AppConfig>) -> Vec<Display> {
         let mut np = 0u32;
         let mut nm = 0u32;
+        let mut paths;
+        let mut modes;
         unsafe {
-            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err()
-                || np == 0
-            {
+            let mut ok = false;
+            paths = Vec::new();
+            modes = Vec::new();
+            for _ in 0..3 {
+                if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err()
+                    || np == 0
+                {
+                    return Vec::new();
+                }
+                paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+                modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+                match QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut np,
+                    paths.as_mut_ptr(),
+                    &mut nm,
+                    modes.as_mut_ptr(),
+                    None,
+                ) {
+                    err if err == windows::Win32::Foundation::ERROR_SUCCESS => {
+                        ok = true;
+                        break;
+                    }
+                    err if err == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER => {
+                        continue;
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+            if !ok {
                 return Vec::new();
             }
-            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-            if QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut np,
-                paths.as_mut_ptr(),
-                &mut nm,
-                modes.as_mut_ptr(),
-                None,
-            )
-            .is_err()
-            {
-                return Vec::new();
-            }
+            let _ = &modes;
 
             let mut out = Vec::with_capacity(np as usize);
             for p in paths.iter().take(np as usize) {
@@ -638,7 +654,7 @@ impl Display {
                     break;
                 }
                 let id = utf16_z(&dd.DeviceID);
-                if id.to_lowercase().contains(&match_str) {
+                if !match_str.is_empty() && id.to_lowercase().contains(&match_str) {
                     return Some(id);
                 }
                 i += 1;
@@ -699,11 +715,21 @@ impl Display {
     }
 
     pub fn scan_all_vcp(&self) -> BTreeMap<u8, (u32, u32)> {
+        self.scan_all_vcp_cancelable(None)
+    }
+
+    pub fn scan_all_vcp_cancelable(
+        &self,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> BTreeMap<u8, (u32, u32)> {
         let Some(sess) = self.open_ddc() else {
             return BTreeMap::new();
         };
         let mut res = BTreeMap::new();
         for c in 0u8..=255 {
+            if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                break;
+            }
             if let Some(v) = sess.read_vcp(c) {
                 res.insert(c, v);
             }
@@ -1000,6 +1026,10 @@ pub fn extract_edid_id(device_path: &str) -> Option<String> {
 pub fn read_edid_raw(device_path: &str) -> Option<Vec<u8>> {
     let parts: Vec<&str> = device_path.split('#').collect();
     if parts.len() < 3 {
+        return None;
+    }
+    let bad_seg = |s: &str| s.is_empty() || s.contains('\\') || s.contains('/') || s.contains("..");
+    if bad_seg(parts[1]) || bad_seg(parts[2]) {
         return None;
     }
     let subkey = format!(

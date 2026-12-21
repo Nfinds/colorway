@@ -221,11 +221,15 @@ impl App {
             t.text,
         );
 
-        // Bottom row: summary + hotkey chip
+        // Bottom row: summary + hotkey chip (elided so long hotkeys never overflow card)
         let bottom_y = draw_rect.bottom() - 22.0;
-        let hk_galley = ui.fonts(|f| {
-            f.layout_no_wrap(hotkey.to_owned(), theme::key().resolve(ui.style()), t.faint)
-        });
+        let hk_galley = widgets::elided(
+            ui,
+            hotkey,
+            theme::key(),
+            t.faint,
+            (draw_rect.width() * 0.45).max(40.0),
+        );
         let hk_reserve = if hotkey.is_empty() {
             0.0
         } else {
@@ -805,10 +809,13 @@ impl App {
             );
             return;
         };
-        let (lo, hi) = m.brightness_bounds;
+        let (lo_raw, hi_raw) = m.brightness_bounds;
+        let lo = lo_raw.clamp(0, 100);
+        let hi = hi_raw.clamp(0, 100);
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
         let range = Range {
-            min: f64::from(lo.clamp(0, 100)),
-            max: f64::from(hi.clamp(lo.clamp(0, 100), 100)),
+            min: f64::from(lo),
+            max: f64::from(hi),
             step: 1.0,
         };
         value = value.clamp(range.min, range.max);

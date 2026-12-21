@@ -597,7 +597,7 @@ mod tests {
 
     /// What the demo and the views must not reach for: the real program goes through
     /// `RealBackend` only.
-    const REAL: [&str; 14] = [
+    const REAL: [&str; 21] = [
         "Engine::new",
         "RealBackend",
         "Display::",
@@ -612,6 +612,13 @@ mod tests {
         "log_msg",
         "Command::new",
         "copy_text",
+        "std::net",
+        "std::process",
+        "windows::",
+        "WinHttp",
+        "ShellExecute",
+        "OpenClipboard",
+        "std::env",
     ];
 
     #[test]
@@ -629,6 +636,7 @@ mod tests {
             ("model.rs", include_str!("model.rs")),
             ("widgets.rs", include_str!("widgets.rs")),
             ("window.rs", include_str!("window.rs")),
+            ("test_pattern.rs", include_str!("test_pattern.rs")),
         ];
         for (name, source) in sources {
             // The tests name the words they look for.

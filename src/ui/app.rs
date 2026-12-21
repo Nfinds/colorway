@@ -43,13 +43,17 @@ pub enum Event {
     },
     InputSwitched(Result<String, String>),
     PauseFailed(String),
-    Lab(LabStatus),
+    Lab {
+        display: String,
+        status: LabStatus,
+    },
     Scanned {
         ticket: u64,
         scan: Option<Scan>,
     },
     JellyfinTested(Status),
     Snapshot(Box<Snapshot>, bool),
+    WorkerPanicked,
     Assigned {
         change: AssignChange,
         saved: Result<(), String>,
@@ -94,7 +98,8 @@ pub struct App {
     events: Receiver<Event>,
     sender: Sender<Event>,
     /// Presets for the live preview; the newest one wins.
-    pub preview: Sender<(String, ColorPreset)>,
+    pub preview: Sender<(u64, String, ColorPreset)>,
+    preview_gen: Arc<std::sync::atomic::AtomicU64>,
     /// The Color Lab is open, so the tray waits to re-apply the profile.
     lab_open: Arc<AtomicBool>,
 
@@ -141,24 +146,39 @@ pub struct App {
     pub theme_pref: Option<egui::Theme>,
     /// Display IDs whose Command Desk EDID / 0x60 details drawer is expanded.
     pub expanded_displays: std::collections::BTreeSet<String>,
+    /// Cancel signal for an active Learn VCP scan so the user is never trapped.
+    pub scan_cancel: Arc<AtomicBool>,
 
     close_confirmed: bool,
 }
 
-/// The lab worker: only the newest of the waiting presets is shown.
+/// The lab worker: only the newest preset matching the current generation is shown.
 fn preview_worker(
     backend: Arc<dyn Backend>,
     ctx: egui::Context,
     done: Sender<Event>,
-) -> Sender<(String, ColorPreset)> {
-    let (tx, rx) = mpsc::channel::<(String, ColorPreset)>();
+    gen: Arc<std::sync::atomic::AtomicU64>,
+) -> Sender<(u64, String, ColorPreset)> {
+    let (tx, rx) = mpsc::channel::<(u64, String, ColorPreset)>();
     thread::spawn(move || {
         while let Ok(mut next) = rx.recv() {
             while let Ok(newer) = rx.try_recv() {
                 next = newer;
             }
-            let status = backend.preview(&next.0, &next.1);
-            if done.send(Event::Lab(status)).is_err() {
+            if next.0 != gen.load(Ordering::Acquire) {
+                continue;
+            }
+            let display = next.1.clone();
+            let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                backend.preview(&next.1, &next.2)
+            })) {
+                Ok(s) => s,
+                Err(_) => LabStatus::note("Preview encountered an unexpected error."),
+            };
+            if next.0 != gen.load(Ordering::Acquire) {
+                continue;
+            }
+            if done.send(Event::Lab { display, status }).is_err() {
                 break;
             }
             ctx.request_repaint();
@@ -175,7 +195,13 @@ impl App {
         lab_open: Arc<AtomicBool>,
     ) -> Self {
         let (sender, events) = mpsc::channel();
-        let preview = preview_worker(Arc::clone(&backend), ctx.clone(), sender.clone());
+        let preview_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let preview = preview_worker(
+            Arc::clone(&backend),
+            ctx.clone(),
+            sender.clone(),
+            Arc::clone(&preview_gen),
+        );
         let cfg = backend.config();
         let mut app = Self {
             config_problem: backend.config_problem(),
@@ -193,6 +219,7 @@ impl App {
             events,
             sender,
             preview,
+            preview_gen,
             lab_open,
             monitors: Vec::new(),
             loaded: false,
@@ -217,6 +244,7 @@ impl App {
             lab_stale: false,
             theme_pref: None,
             expanded_displays: std::collections::BTreeSet::new(),
+            scan_cancel: Arc::new(AtomicBool::new(false)),
             close_confirmed: false,
         };
         app.refresh_displays();
@@ -225,15 +253,29 @@ impl App {
         app
     }
 
-    /// Runs `job` away from the window and wakes it with the result.
+    /// Runs `job` away from the window and wakes it with the result (panic-safe).
     pub fn spawn(&self, job: impl FnOnce(&dyn Backend) -> Event + Send + 'static) {
         let backend = Arc::clone(&self.backend);
         let sender = self.sender.clone();
         let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let _ = sender.send(job(backend.as_ref()));
+            let ev = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                job(backend.as_ref())
+            })) {
+                Ok(ev) => ev,
+                Err(_) => Event::WorkerPanicked,
+            };
+            let _ = sender.send(ev);
             ctx.request_repaint();
         });
+    }
+
+    pub fn current_preview_gen(&self) -> u64 {
+        self.preview_gen.load(Ordering::Acquire)
+    }
+
+    pub fn bump_preview_gen(&self) -> u64 {
+        self.preview_gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Takes over what the configuration and the state say now.
@@ -311,6 +353,8 @@ impl App {
         if self.applying.is_some() {
             return;
         }
+        self.bump_preview_gen();
+        self.brightness.clear();
         self.applying = Some("Safe reset".into());
         self.applied_at = None;
         self.apply_errors.clear();
@@ -335,10 +379,16 @@ impl App {
         let sender = self.sender.clone();
         let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let result = backend.set_input_source(&id, code).map(|()| {
-                let label = crate::display::input_source_label(code).unwrap_or("?");
-                format!("Input switched to 0x{code:02X} ({label}).")
-            });
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                backend.set_input_source(&id, code)
+            })) {
+                Ok(Ok(())) => {
+                    let label = crate::display::input_source_label(code).unwrap_or("?");
+                    Ok(format!("Input switched to 0x{code:02X} ({label})."))
+                }
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("Unexpected internal error while switching input.".into()),
+            };
             let _ = sender.send(Event::InputSwitched(result));
             ctx.request_repaint();
         });
@@ -406,8 +456,12 @@ impl App {
 
     pub fn enter(&mut self, view: DashboardTab) {
         let leaving_lab = self.view == DashboardTab::Lab && view != DashboardTab::Lab;
+        if self.view == DashboardTab::Auto && view != DashboardTab::Auto {
+            crate::winutil::zero_string(&mut self.automation.key);
+        }
         self.view = view;
         if leaving_lab {
+            self.bump_preview_gen();
             self.backend.notify("lab-end");
             self.lab_open.store(false, Ordering::Relaxed);
             self.lab.close();
@@ -450,6 +504,8 @@ impl App {
         if self.applying.is_some() {
             return;
         }
+        self.bump_preview_gen();
+        self.brightness.clear();
         self.applying = Some(profile.name.clone());
         self.applied_at = None;
         self.apply_errors.clear();
@@ -530,10 +586,21 @@ impl App {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Displays {
-                    monitors,
+                    mut monitors,
                     differences,
                     jellyfin,
                 } => {
+                    // Preserve optimistic slider positions for displays with pending debounced writes.
+                    for m in &mut monitors {
+                        if let (Some((pct, _)), Some((_, max))) =
+                            (self.brightness.get(&m.id), m.brightness)
+                        {
+                            let want = (f64::from(max) * f64::from(*pct) / 100.0).round() as u32;
+                            m.brightness = Some((want, max));
+                        }
+                    }
+                    self.expanded_displays
+                        .retain(|id| monitors.iter().any(|m| &m.id == id));
                     self.monitors = monitors;
                     self.differences = differences;
                     self.jellyfin = jellyfin;
@@ -557,12 +624,25 @@ impl App {
                     Err(err) => self.report_problem(format!("Input switch failed: {err}")),
                 },
                 Event::PauseFailed(err) => self.report_problem(err),
-                Event::Lab(status) => self.lab.status = status,
+                Event::Lab { display, status } => {
+                    if self.lab.display.as_deref() == Some(display.as_str()) {
+                        self.lab.status = status;
+                    }
+                }
                 Event::Scanned { ticket, scan } => self.scanned(ticket, scan),
                 Event::JellyfinTested(status) => {
                     self.automation.message = status.text.clone();
                     self.jellyfin = status;
-                    self.refresh_displays();
+                }
+                Event::WorkerPanicked => {
+                    self.applying = None;
+                    self.queued = None;
+                    self.checking = false;
+                    self.loaded = true;
+                    if self.system.learn.scanning() {
+                        self.system.learn.restart();
+                    }
+                    self.report_problem("A background task stopped unexpectedly.".into());
                 }
                 Event::Snapshot(snapshot, tray) => {
                     self.snapshot = Some((*snapshot, tray));
@@ -626,7 +706,11 @@ impl App {
             // Issue #1: never wipe errors of a failed apply or replace an open discard prompt.
             if ok && !self.unsaved() {
                 self.choose_profile(&next);
-            } else if !ok {
+            } else if ok {
+                self.report_problem(format!(
+                    "Queued switch to \"{next}\" was skipped because Color Lab has unsaved changes."
+                ));
+            } else {
                 self.report_problem(format!(
                     "Queued switch to \"{next}\" was paused because \"{profile}\" failed."
                 ));
@@ -649,7 +733,11 @@ impl App {
         for id in due_ids {
             if let Some((percent, _)) = self.brightness.remove(&id) {
                 let backend = Arc::clone(&self.backend);
-                thread::spawn(move || backend.set_brightness(&id, percent));
+                thread::spawn(move || {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.set_brightness(&id, percent);
+                    }));
+                });
             }
         }
         for (_, due) in self.brightness.values() {
@@ -734,15 +822,54 @@ impl App {
     }
 
     /// Unsaved changes also keep the window open until the user has answered.
+    fn cleanup_before_close(&mut self) {
+        crate::winutil::zero_string(&mut self.automation.key);
+        self.bump_preview_gen();
+        self.scan_cancel.store(true, Ordering::Relaxed);
+        // Best-effort non-blocking brightness flush (bounded wait) so slow DDC never freezes UI.
+        let pending = std::mem::take(&mut self.brightness);
+        if !pending.is_empty() {
+            let handles: Vec<_> = pending
+                .into_iter()
+                .map(|(id, (percent, _))| {
+                    let backend = Arc::clone(&self.backend);
+                    thread::spawn(move || {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.set_brightness(&id, percent);
+                        }));
+                    })
+                })
+                .collect();
+            let _ = handles.len();
+        }
+    }
+
     fn guard_close(&mut self, ctx: &egui::Context) {
         let closing = ctx.input(|i| i.viewport().close_requested());
-        if closing && self.unsaved() && !self.close_confirmed {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.ask(Pending::Close);
+        if closing && !self.close_confirmed {
+            if self.unsaved() {
+                self.palette.open = false;
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.ask(Pending::Close);
+            } else if self.system.learn.scanning() {
+                // Cancel the read-only VCP scan and allow close right away.
+                self.scan_cancel.store(true, Ordering::Relaxed);
+                self.system.learn.restart();
+                self.cleanup_before_close();
+            } else if self.applying.is_some() {
+                self.palette.open = false;
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.report_problem(
+                    "Profile switch in progress — try closing again in a moment.".into(),
+                );
+            } else {
+                self.cleanup_before_close();
+            }
         }
     }
 
     pub fn close_now(&mut self) {
+        self.cleanup_before_close();
         self.close_confirmed = true;
         self.ctx.send_viewport_cmd(ViewportCommand::Close);
     }

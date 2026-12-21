@@ -5,7 +5,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -18,8 +18,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PeekNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, OpenEventW, OpenProcess, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
@@ -105,6 +105,49 @@ fn open_pipe(pipe: &str, wait_for_missing: bool) -> std::io::Result<File> {
 }
 
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
+const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads a bounded reply from a synchronous client pipe handle with a hard deadline,
+/// so a stalled or flooding peer cannot block or OOM the caller.
+fn read_reply_bounded(f: &mut File, limit: Duration) -> Result<Vec<u8>, String> {
+    use std::os::windows::io::AsRawHandle;
+    const ERROR_BROKEN_PIPE: i32 = 109;
+    let handle = HANDLE(f.as_raw_handle());
+    let deadline = Instant::now() + limit;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if out.len() >= MAX_REPLY_BYTES {
+            return Err("The tray reply exceeded the 4 MiB limit.".into());
+        }
+        let mut avail = 0u32;
+        if let Err(e) = unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None) } {
+            if e.code()
+                == windows::Win32::Foundation::WIN32_ERROR(ERROR_BROKEN_PIPE as u32).to_hresult()
+                || !out.is_empty()
+            {
+                return Ok(out);
+            }
+            return Err(format!("The tray reply failed: {e}"));
+        }
+        if avail == 0 {
+            if Instant::now() >= deadline {
+                return Err("The tray reply timed out.".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let want = (avail as usize)
+            .min(buf.len())
+            .min(MAX_REPLY_BYTES - out.len());
+        match f.read(&mut buf[..want]) {
+            Ok(0) => return Ok(out),
+            Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE) => return Ok(out),
+            Err(e) => return Err(format!("The tray reply failed: {e}")),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+}
 
 /// Sends a single-line command to the running Tray daemon via Named Pipe.
 pub fn send_command(cmd: &str) -> Result<String, String> {
@@ -118,9 +161,8 @@ fn send_at(pipe: &str, cmd: &str) -> Result<String, String> {
     }
     let mut f = open_pipe(pipe, false).map_err(|e| format!("IPC not reachable: {e}"))?;
     f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-    let mut resp = String::new();
-    let _ = f.read_to_string(&mut resp);
-    Ok(resp)
+    let reply = read_reply_bounded(&mut f, CLIENT_LIMIT)?;
+    Ok(String::from_utf8_lossy(&reply).into_owned())
 }
 
 pub const NOT_RUNNING: &str = "The Colorway tray app is not running. Start Colorway and try again.";
@@ -131,9 +173,8 @@ pub fn request(cmd: &str) -> Result<String, String> {
 }
 
 fn request_at(pipe: &str, cmd: &str) -> Result<String, String> {
-    // The server reads once, into a buffer of 2048 bytes.
     let line = format!("{cmd}\n");
-    if line.len() > 2000 {
+    if line.len() > MAX_COMMAND_BYTES {
         return Err("The request is too long.".into());
     }
     let mut f = open_pipe(pipe, true).map_err(|e| match e.raw_os_error() {
@@ -141,9 +182,7 @@ fn request_at(pipe: &str, cmd: &str) -> Result<String, String> {
         _ => format!("The tray app cannot be reached: {e}"),
     })?;
     f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-    let mut reply = Vec::new();
-    // What has arrived counts, also if the read ends in an error.
-    let _ = f.read_to_end(&mut reply);
+    let reply = read_reply_bounded(&mut f, CLIENT_LIMIT)?;
     read_reply(String::from_utf8_lossy(&reply).into_owned())
 }
 
@@ -250,7 +289,7 @@ fn create_pipe(name: &[u16], first: bool) -> windows::core::Result<Owned> {
             PCWSTR(name.as_ptr()),
             open,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
+            2,
             4096,
             4096,
             0,
@@ -333,7 +372,7 @@ fn serve_pipe(
         hEvent: event.0,
         ..Default::default()
     };
-    let limit = u32::try_from(limit.as_millis()).unwrap_or(INFINITE);
+    let limit_ms = u32::try_from(limit.as_millis()).unwrap_or(INFINITE);
     let mut next = None;
     while !stop.load(Ordering::Relaxed) {
         let Some(pipe) = next.take().or_else(|| claim_pipe(&name, stop)) else {
@@ -354,13 +393,22 @@ fn serve_pipe(
             continue;
         }
 
+        // Single overall deadline per connection prevents Slowloris stalls on the IPC thread.
+        let deadline = Instant::now() + limit;
         let mut acc = Vec::new();
         let mut chunk = [0u8; 2048];
-        let mut ok_read = false;
+        let mut saw_newline = false;
         while acc.len() < MAX_COMMAND_BYTES {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let rem_ms = u32::try_from(remaining.as_millis())
+                .unwrap_or(limit_ms)
+                .max(1);
             let mut read = overlapped();
             let started = unsafe { ReadFile(pipe.0, Some(&mut chunk), None, Some(&mut read)) };
-            let Some(length) = finish(&pipe, &read, started, limit) else {
+            let Some(length) = finish(&pipe, &read, started, rem_ms) else {
                 break;
             };
             if length == 0 {
@@ -369,13 +417,13 @@ fn serve_pipe(
             let slice = &chunk[..length as usize];
             if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
                 acc.extend_from_slice(&slice[..nl]);
-                ok_read = true;
+                saw_newline = true;
                 break;
             }
             acc.extend_from_slice(slice);
-            ok_read = true;
         }
-        if !ok_read || acc.is_empty() || acc.len() >= MAX_COMMAND_BYTES {
+        // Only dispatch complete newline-terminated commands (prevents truncated command execution).
+        if !saw_newline || acc.is_empty() || acc.len() >= MAX_COMMAND_BYTES {
             continue;
         }
         let request = String::from_utf8_lossy(&acc).trim().to_string();
@@ -384,9 +432,16 @@ fn serve_pipe(
             client = 0;
         }
         let reply = handler(&request, client);
+        let rem_write = u32::try_from(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(limit_ms)
+        .max(1000);
         let mut write = overlapped();
         let started = unsafe { WriteFile(pipe.0, Some(reply.as_bytes()), None, Some(&mut write)) };
-        finish(&pipe, &write, started, limit);
+        finish(&pipe, &write, started, rem_write);
         // `pipe` closes without `DisconnectNamedPipe`, which would drop an answer not yet
         // read, and without `FlushFileBuffers`, which waits for a client that never reads.
     }
@@ -427,7 +482,8 @@ impl LabSessions {
         paused.store(any, Ordering::SeqCst);
     }
 
-    /// True if no Color Lab is open any more.
+    /// True if no Color Lab is open any more. Keeps the PID mapped to `false` so re-opening
+    /// Color Lab in the same process does not register a duplicate exit watcher; `exited()` removes it.
     pub fn end(&self, pid: u32, paused: &AtomicBool) -> bool {
         let mut open = self.lock();
         if let Some(o) = open.get_mut(&pid) {
@@ -487,7 +543,7 @@ mod tests {
     fn without_a_tray_the_request_says_so() {
         let nobody = format!(r"\\.\pipe\mp-test-nobody-{}", std::process::id());
         assert_eq!(request_at(&nobody, SNAPSHOT), Err(NOT_RUNNING.into()));
-        assert!(request_at(&nobody, &"x".repeat(2100))
+        assert!(request_at(&nobody, &"x".repeat(MAX_COMMAND_BYTES + 10))
             .unwrap_err()
             .contains("too long"));
     }

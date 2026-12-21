@@ -215,6 +215,9 @@ pub fn read_matrix(display_id: u32) -> Option<[f32; 12]> {
     if rc != 0 || c.monitor_color_space == 0 || c.use_matrix1 == 0 {
         return None;
     }
+    if !c.matrix1.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     Some(c.matrix1)
 }
 
@@ -222,7 +225,9 @@ pub fn matrix_equals(current: Option<&[f32; 12]>, wanted: &Mat3) -> bool {
     let Some(cur) = current else { return false };
     for i in 0..3 {
         for j in 0..3 {
-            if ((cur[i * 4 + j] as f64) - wanted[i][j]).abs() > 1e-3 {
+            let cv = cur[i * 4 + j] as f64;
+            let wv = wanted[i][j];
+            if !cv.is_finite() || !wv.is_finite() || (cv - wv).abs() > 1e-3 {
                 return false;
             }
         }
@@ -390,7 +395,7 @@ pub fn ensure_dither_8bit_temporal(display_id: u32) -> Result<Option<String>, St
         let mut gpu: *mut c_void = std::ptr::null_mut();
         let mut output_id: u32 = 0;
         let rc = gpu_out(display_id, &mut gpu, &mut output_id);
-        if rc != 0 {
+        if rc != 0 || gpu.is_null() {
             return Err(format!("Dithering (GPU/output): {}", error_text(rc)));
         }
         let mut gpu_id: u32 = 0;
@@ -411,6 +416,15 @@ pub fn ensure_dither_8bit_temporal(display_id: u32) -> Result<Option<String>, St
 mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn matrix_equals_rejects_nan() {
+        let mut cur = [0.0f32; 12];
+        cur[0] = f32::NAN;
+        cur[5] = 1.0;
+        cur[10] = 1.0;
+        assert!(!matrix_equals(Some(&cur), &crate::color_math::IDENTITY));
+    }
 
     #[test]
     fn csc_struct_layout_matches_nvapi_abi() {
