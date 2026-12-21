@@ -587,10 +587,22 @@ impl Display {
     // --- Windows Color System (ICC / WCS) ---
 
     pub fn read_sdr_profile(&self) -> Option<String> {
-        let m = mscms()?;
+        self.read_sdr_profile_checked().ok().flatten()
+    }
+
+    /// Reads the default SDR ICC profile, distinguishing "no default profile assigned"
+    /// (`Ok(None)`) from real MSCMS query errors (`Err`).
+    pub fn read_sdr_profile_checked(&self) -> Result<Option<String>, String> {
+        let m = mscms().ok_or_else(|| "mscms.dll not available".to_string())?;
         let mut scope: i32 = 0;
         unsafe {
-            let _ = (m.get_user_scope)(self.adapter, self.source_id, &mut scope);
+            let s_hr = (m.get_user_scope)(self.adapter, self.source_id, &mut scope);
+            if s_hr != 0 {
+                return Err(format!(
+                    "ColorProfileGetDisplayUserScope failed (hr=0x{:X})",
+                    s_hr as u32
+                ));
+            }
             let mut ptr: *mut u16 = std::ptr::null_mut();
             let hr = (m.get_display_default)(
                 scope,
@@ -604,9 +616,14 @@ impl Display {
                 let s = utf16_ptr_bounded(ptr, 1024);
                 // Microsoft docs: ColorProfileGetDisplayDefault allocates via LocalAlloc -> LocalFree
                 let _ = LocalFree(HLOCAL(ptr as *mut c_void));
-                Some(s)
+                Ok(Some(s))
+            } else if hr == 0 || hr == 2 || hr == 0x8007_0002_u32 as i32 {
+                Ok(None)
             } else {
-                None
+                Err(format!(
+                    "ColorProfileGetDisplayDefault failed (hr=0x{:X})",
+                    hr as u32
+                ))
             }
         }
     }
@@ -663,19 +680,34 @@ impl Display {
         None
     }
 
-    pub fn set_sdr_profile(&self, profile: &str) -> Result<(), String> {
-        let m = mscms().ok_or_else(|| "mscms.dll not available".to_string())?;
+    fn ensure_per_user_scope(&self, m: &MscmsApi) -> Result<(), String> {
         let mut scope = 0i32;
         unsafe {
-            let _ = (m.get_user_scope)(self.adapter, self.source_id, &mut scope);
+            let hr = (m.get_user_scope)(self.adapter, self.source_id, &mut scope);
+            if hr != 0 {
+                return Err(format!(
+                    "ColorProfileGetDisplayUserScope failed (hr=0x{hr:X})"
+                ));
+            }
             if scope != SCOPE_USER {
                 let dev = self
                     .wcs_device_id()
                     .ok_or_else(|| "device name for the color profile not found".to_string())?;
-                let dev_w: Vec<u16> = dev.encode_utf16().chain(Some(0)).collect();
-                let _ = (m.set_use_per_user)(dev_w.as_ptr(), CLASS_MONITOR, 1);
+                let dev_w = wide_z(&dev);
+                let ok = (m.set_use_per_user)(dev_w.as_ptr(), CLASS_MONITOR, 1);
+                if ok == 0 {
+                    return Err("WcsSetUsePerUserProfiles failed".into());
+                }
             }
-            let prof_w: Vec<u16> = profile.encode_utf16().chain(Some(0)).collect();
+        }
+        Ok(())
+    }
+
+    pub fn set_sdr_profile(&self, profile: &str) -> Result<(), String> {
+        let m = mscms().ok_or_else(|| "mscms.dll not available".to_string())?;
+        self.ensure_per_user_scope(m)?;
+        let prof_w = wide_z(profile);
+        unsafe {
             let hr1 = (m.add_assoc)(
                 SCOPE_USER,
                 prof_w.as_ptr(),
@@ -698,6 +730,155 @@ impl Display {
                 Err(format!("profile API hr=0x{:X}/0x{:X}", hr1, hr2))
             }
         }
+    }
+
+    /// Queries whether Windows reports hardware color pipeline (`MHC2`) support for this display.
+    pub fn mhc2_supported(&self) -> Option<bool> {
+        let m = mscms()?;
+        let get_caps = m.get_caps?;
+        let mut scope = SCOPE_USER;
+        unsafe {
+            let _ = (m.get_user_scope)(self.adapter, self.source_id, &mut scope);
+        }
+        let mut caps = Mhc2Caps {
+            size: std::mem::size_of::<Mhc2Caps>() as u32,
+            supports_mhc2: 0,
+            regamma_lut_entry_count: 0,
+            csc_xyz_matrix_rows: 0,
+            csc_xyz_matrix_columns: 0,
+        };
+        let hr = unsafe { get_caps(scope, self.adapter, self.source_id, WCS_CAP_MHC2, &mut caps) };
+        if hr == 0 {
+            Some(
+                caps.supports_mhc2 != 0
+                    && caps.csc_xyz_matrix_rows >= 3
+                    && caps.csc_xyz_matrix_columns >= 3
+                    && caps.regamma_lut_entry_count >= 2,
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Installs a managed MHC2 `.icm` profile from an isolated temp directory and makes it
+    /// this display's active SDR default profile. Refuses to overwrite the currently active
+    /// filename, and rolls back the newly installed file on failure.
+    pub fn install_and_set_mhc2(&self, filename: &str, bytes: &[u8]) -> Result<(), String> {
+        if !crate::mhc2::is_managed_name(filename) {
+            return Err("invalid managed MHC2 profile filename".into());
+        }
+        let m = mscms().ok_or_else(|| "mscms.dll not available".to_string())?;
+        let install = m
+            .install_profile
+            .ok_or_else(|| "InstallColorProfileW unavailable".to_string())?;
+        self.ensure_per_user_scope(m)?;
+
+        let prev_live = self.read_sdr_profile();
+        if prev_live
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(filename))
+        {
+            return Err(format!(
+                "refusing to replace currently active MHC2 slot {filename}"
+            ));
+        }
+
+        let dir = TempMhc2Dir::create()?;
+        let path = dir.0.join(filename);
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| format!("create temp MHC2 profile: {e}"))?;
+            f.write_all(bytes)
+                .map_err(|e| format!("write temp MHC2 profile: {e}"))?;
+        }
+
+        // Clean any stale inactive copy of the target slot before installing updated bytes.
+        let file_w = wide_z(filename);
+        unsafe {
+            if let Some(remove) = m.remove_assoc {
+                let _ = remove(SCOPE_USER, file_w.as_ptr(), self.adapter, self.source_id, 0);
+            }
+            if let Some(uninstall) = m.uninstall_profile {
+                let _ = uninstall(std::ptr::null(), file_w.as_ptr(), 1);
+            }
+        }
+        let path_w = wide_z(&path.to_string_lossy());
+        let ok = unsafe { install(std::ptr::null(), path_w.as_ptr()) };
+        if ok == 0 {
+            let err = unsafe { windows::Win32::Foundation::GetLastError().0 };
+            return Err(format!("InstallColorProfileW failed (err={err})"));
+        }
+
+        if let Err(e) = self.set_sdr_profile(filename) {
+            if let Some(prev) = prev_live.as_deref() {
+                let _ = self.set_sdr_profile(prev);
+            }
+            self.uninstall_mhc2_slot(filename);
+            return Err(e);
+        }
+        match self.read_sdr_profile() {
+            Some(cur) if cur.eq_ignore_ascii_case(filename) => Ok(()),
+            other => {
+                if let Some(prev) = prev_live.as_deref() {
+                    let _ = self.set_sdr_profile(prev);
+                }
+                self.uninstall_mhc2_slot(filename);
+                Err(format!(
+                    "MHC2 profile readback mismatch (expected {filename}, got {})",
+                    other.as_deref().unwrap_or("-")
+                ))
+            }
+        }
+    }
+
+    /// Uninstalls an obsolete managed MHC2 profile slot (best-effort cleanup).
+    pub fn uninstall_mhc2_slot(&self, filename: &str) {
+        if !crate::mhc2::is_managed_name(filename) {
+            return;
+        }
+        let Some(m) = mscms() else { return };
+        let file_w = wide_z(filename);
+        unsafe {
+            if let Some(remove) = m.remove_assoc {
+                let _ = remove(SCOPE_USER, file_w.as_ptr(), self.adapter, self.source_id, 0);
+            }
+            if let Some(uninstall) = m.uninstall_profile {
+                let _ = uninstall(std::ptr::null(), file_w.as_ptr(), 1);
+            }
+        }
+    }
+
+    /// Removes managed A/B MHC2 slots for `key` after restoring `restore_profile` when active.
+    /// Never deletes the active SDR default profile if readback failed or restoration is missing;
+    /// when Windows reports no default profile (`Ok(None)`), safely removes leftover managed slots.
+    pub fn clear_mhc2_slots(&self, key: &str, restore_profile: Option<&str>) -> Result<(), String> {
+        let cur = self.read_sdr_profile_checked()?;
+        let cur_is_managed = cur
+            .as_deref()
+            .is_some_and(|name| crate::mhc2::is_slot_for(key, name));
+        if cur_is_managed {
+            let restore = restore_profile.filter(|s| !s.is_empty()).ok_or_else(|| {
+                "no fallback SDR profile provided for active MHC2 slot".to_string()
+            })?;
+            self.set_sdr_profile(restore)?;
+            match self.read_sdr_profile_checked()? {
+                Some(after) if after.eq_ignore_ascii_case(restore) => {}
+                other => {
+                    return Err(format!(
+                        "fallback SDR profile readback mismatch (expected {restore}, got {})",
+                        other.as_deref().unwrap_or("-")
+                    ));
+                }
+            }
+        }
+        for slot in crate::mhc2::slot_names(key) {
+            self.uninstall_mhc2_slot(&slot);
+        }
+        Ok(())
     }
 
     // --- Batched DDC/CI ---
@@ -955,21 +1136,69 @@ fn header(info_type: i32, size: usize, adapter: LUID, id: u32) -> DISPLAYCONFIG_
 
 // --- Dynamic mscms.dll loader (Windows 11 WCS per-display API) ---
 
+const WCS_CAP_MHC2: u32 = 2;
+
+#[repr(C)]
+struct Mhc2Caps {
+    size: u32,
+    supports_mhc2: i32,
+    regamma_lut_entry_count: u32,
+    csc_xyz_matrix_rows: u32,
+    csc_xyz_matrix_columns: u32,
+}
+
+struct TempMhc2Dir(std::path::PathBuf);
+
+impl TempMhc2Dir {
+    fn create() -> Result<Self, String> {
+        use std::hash::{BuildHasher, Hasher};
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u32(std::process::id());
+            h.write_u64(n);
+            let p = base.join(format!("colorway-mhc2-{:016x}", h.finish()));
+            match std::fs::create_dir(&p) {
+                Ok(()) => return Ok(Self(p)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create temp MHC2 dir: {e}")),
+            }
+        }
+        Err("could not allocate unique temp directory for MHC2 profile".into())
+    }
+}
+
+impl Drop for TempMhc2Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 type ColorProfileAddAssocFn =
     unsafe extern "system" fn(i32, *const u16, LUID, u32, i32, i32) -> i32;
+type ColorProfileRemoveAssocFn = unsafe extern "system" fn(i32, *const u16, LUID, u32, i32) -> i32;
 type ColorProfileSetDefaultFn =
     unsafe extern "system" fn(i32, *const u16, i32, i32, LUID, u32) -> i32;
 type ColorProfileGetDefaultFn =
     unsafe extern "system" fn(i32, LUID, u32, i32, i32, *mut *mut u16) -> i32;
 type ColorProfileGetUserScopeFn = unsafe extern "system" fn(LUID, u32, *mut i32) -> i32;
+type ColorProfileGetCapsFn = unsafe extern "system" fn(i32, LUID, u32, u32, *mut Mhc2Caps) -> i32;
 type WcsSetUsePerUserFn = unsafe extern "system" fn(*const u16, u32, i32) -> i32;
+type InstallColorProfileFn = unsafe extern "system" fn(*const u16, *const u16) -> i32;
+type UninstallColorProfileFn = unsafe extern "system" fn(*const u16, *const u16, i32) -> i32;
 
 struct MscmsApi {
     add_assoc: ColorProfileAddAssocFn,
+    remove_assoc: Option<ColorProfileRemoveAssocFn>,
     set_default_assoc: ColorProfileSetDefaultFn,
     get_display_default: ColorProfileGetDefaultFn,
     get_user_scope: ColorProfileGetUserScopeFn,
+    get_caps: Option<ColorProfileGetCapsFn>,
     set_use_per_user: WcsSetUsePerUserFn,
+    install_profile: Option<InstallColorProfileFn>,
+    uninstall_profile: Option<UninstallColorProfileFn>,
 }
 
 unsafe impl Send for MscmsApi {}
@@ -987,10 +1216,21 @@ fn mscms() -> Option<&'static MscmsApi> {
                     std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
                 }};
             }
+            macro_rules! proc_opt {
+                ($name:literal, $ty:ty) => {
+                    GetProcAddress(m, PCSTR($name.as_ptr())).map(|p| {
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
+                    })
+                };
+            }
             Some(MscmsApi {
                 add_assoc: proc!(
                     b"ColorProfileAddDisplayAssociation\0",
                     ColorProfileAddAssocFn
+                ),
+                remove_assoc: proc_opt!(
+                    b"ColorProfileRemoveDisplayAssociation\0",
+                    ColorProfileRemoveAssocFn
                 ),
                 set_default_assoc: proc!(
                     b"ColorProfileSetDisplayDefaultAssociation\0",
@@ -1004,7 +1244,13 @@ fn mscms() -> Option<&'static MscmsApi> {
                     b"ColorProfileGetDisplayUserScope\0",
                     ColorProfileGetUserScopeFn
                 ),
+                get_caps: proc_opt!(
+                    b"ColorProfileGetDeviceCapabilities\0",
+                    ColorProfileGetCapsFn
+                ),
                 set_use_per_user: proc!(b"WcsSetUsePerUserProfiles\0", WcsSetUsePerUserFn),
+                install_profile: proc_opt!(b"InstallColorProfileW\0", InstallColorProfileFn),
+                uninstall_profile: proc_opt!(b"UninstallColorProfileW\0", UninstallColorProfileFn),
             })
         })
         .as_ref()

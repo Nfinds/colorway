@@ -7,7 +7,7 @@ use std::thread;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    BOOL, ERROR_FILE_NOT_FOUND, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
@@ -30,17 +30,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetTimer,
-    TrackPopupMenu, TranslateMessage, CHILDID_SELF, DEVICE_NOTIFY_WINDOW_HANDLE,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CHILDID_SELF, DEVICE_NOTIFY_WINDOW_HANDLE,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZESTART, HICON, HMENU, LR_DEFAULTCOLOR, MF_BYCOMMAND, MF_CHECKED,
+    EVENT_SYSTEM_MINIMIZESTART, GW_OWNER, HICON, HMENU, LR_DEFAULTCOLOR, MF_BYCOMMAND, MF_CHECKED,
     MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW,
-    PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE, SM_CXSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE, SM_CXSMICON, SW_RESTORE, SW_SHOWNORMAL,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 use crate::actions::{self, Action, Followup, LastApp, LastSwitch, Live};
@@ -1919,21 +1920,77 @@ fn parse_vk(key: &str) -> Option<u32> {
     }
 }
 
-fn spawn_self_ui(engine: &Engine, args: &[&str]) {
-    static LAST_SPAWN: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
-    let gate = LAST_SPAWN.get_or_init(|| Mutex::new(None));
-    if let Ok(mut last) = gate.lock() {
-        let now = std::time::Instant::now();
-        if last.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(1000)) {
-            return;
-        }
-        *last = Some(now);
+struct WindowSearch {
+    pid: u32,
+    found: Option<HWND>,
+}
+
+unsafe extern "system" fn find_child_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = &mut *(lparam.0 as *mut WindowSearch);
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cmd = Command::new(exe);
-        cmd.args(args);
-        cmd.arg("--config-dir").arg(&engine.paths.dir);
-        let _ = cmd.spawn();
+    if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
+        return BOOL(1);
+    }
+    let mut win_pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+    if win_pid == search.pid {
+        let mut title = [0u16; 32];
+        let len = GetWindowTextW(hwnd, &mut title) as usize;
+        if String::from_utf16_lossy(&title[..len]) == "Colorway" {
+            search.found = Some(hwnd);
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+fn focus_window_of_pid(pid: u32) -> bool {
+    let mut search = WindowSearch { pid, found: None };
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_child_window_proc),
+            LPARAM(&mut search as *mut WindowSearch as isize),
+        );
+        let Some(hwnd) = search.found else {
+            return false;
+        };
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        true
+    }
+}
+
+fn spawn_self_ui(engine: &Engine, args: &[&str]) {
+    static UI_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+    let slot = UI_CHILD.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        if let Some(child) = guard.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {
+                    // Intentionally focuses the single open Colorway window (even if another tab
+                    // was requested) so unsaved Color Lab edits are never silently discarded.
+                    if !focus_window_of_pid(child.id()) {
+                        log_msg("UI process is already running without a visible Colorway window");
+                    }
+                    return;
+                }
+                _ => {
+                    *guard = None;
+                }
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = Command::new(exe);
+            cmd.args(args);
+            cmd.arg("--config-dir").arg(&engine.paths.dir);
+            if let Ok(child) = cmd.spawn() {
+                *guard = Some(child);
+            }
+        }
     }
 }
 

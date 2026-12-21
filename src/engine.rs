@@ -10,11 +10,13 @@ use chrono::Local;
 
 use crate::color_math::{build_matrix, ColorAdjust, Mat3};
 use crate::config::{
-    log_msg, AppConfig, AppPaths, AppState, ColorPreset, MonitorDef, MonitorSettings, ProfileDef,
+    log_msg, AppConfig, AppPaths, AppState, ColorBackend, ColorPreset, Mhc2State, MonitorDef,
+    MonitorSettings, ProfileDef,
 };
 use crate::display::{
     nvidia_driver_version, parse_hex_u8, read_edid_info, DdcBackoff, Display, ALLOWED_INPUT_SOURCES,
 };
+use crate::mhc2;
 use crate::nvapi;
 
 struct BackoffState {
@@ -27,6 +29,7 @@ struct BackoffState {
 struct ColorTracker {
     last_applied: HashMap<u32, ColorAdjust>,
     watch_backoff: HashMap<u32, BackoffState>,
+    mhc2_backoff: HashMap<String, BackoffState>,
     ddc_backoff: HashMap<String, DdcBackoff>,
 }
 
@@ -123,6 +126,7 @@ fn merge_post_hdr_retry(mut first: PresetOutcome, retry: PresetOutcome) -> Repor
     first.report.lines.extend(retry.report.lines);
     first.report.warnings.extend(retry.report.warnings);
     first.report.failed |= retry.report.failed;
+    first.report.used_mhc2 |= retry.report.used_mhc2;
     first.report
 }
 
@@ -136,6 +140,8 @@ pub struct Report {
     pub dither_problem: Option<String>,
     /// Non-fatal driver warnings (e.g. NVIDIA R590+/R620 returning `-104` on CSC during HDR switch).
     pub warnings: Vec<String>,
+    /// True when Windows MHC2 applied the preset in this report.
+    pub used_mhc2: bool,
 }
 
 impl Report {
@@ -182,15 +188,17 @@ impl Report {
         self.failed |= other.failed;
         self.dither_problem = self.dither_problem.take().or(other.dither_problem);
         self.warnings.extend(other.warnings);
+        self.used_mhc2 |= other.used_mhc2;
     }
 }
 
-/// What the driver says about a display's GPU colour.
+/// What the driver or Windows MHC2 says about a display's color transform.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GpuColor {
     Unreadable(String),
     Off,
     Preset(String),
+    Mhc2(String),
     Custom,
 }
 
@@ -200,6 +208,7 @@ impl std::fmt::Display for GpuColor {
             Self::Unreadable(e) => write!(f, "not readable: {e}"),
             Self::Off => write!(f, "off"),
             Self::Preset(name) => write!(f, "on, preset \"{name}\""),
+            Self::Mhc2(name) => write!(f, "on, preset \"{name}\" (MHC2)"),
             Self::Custom => write!(f, "on (custom matrix)"),
         }
     }
@@ -385,6 +394,51 @@ impl Engine {
         });
     }
 
+    fn loaded_mhc2(&self, key: &str) -> Option<Mhc2State> {
+        let state = self
+            .paths
+            .read_state()
+            .or_else(|| self.state.read().ok().map(|s| s.clone()))?;
+        state.mhc2_color.get(key).cloned()
+    }
+
+    fn note_mhc2(&self, key: &str, mhc2_state: Option<Mhc2State>) -> Result<(), String> {
+        if self.loaded_mhc2(key) == mhc2_state {
+            return Ok(());
+        }
+        self.update_state(|s| {
+            match mhc2_state {
+                Some(st) => s.mhc2_color.insert(key.to_string(), st),
+                None => s.mhc2_color.remove(key),
+            };
+        })
+    }
+
+    fn mhc2_matches_live(d: &Display, st: &Mhc2State) -> bool {
+        d.read_sdr_profile()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(&st.profile_file))
+    }
+
+    fn mhc2_matches_preset(d: &Display, p: &ColorPreset, st: &Mhc2State) -> bool {
+        st.adjust == p.adjust
+            && st.primaries == d.effective_primaries()
+            && Self::mhc2_matches_live(d, st)
+    }
+
+    fn clear_mhc2(&self, d: &Display, restore_profile: Option<&str>) -> Result<bool, String> {
+        let key = monitor_key(d);
+        let prev = self.loaded_mhc2(key);
+        let live_managed = d
+            .read_sdr_profile()
+            .is_some_and(|cur| mhc2::is_slot_for(key, &cur));
+        if prev.is_none() && !live_managed {
+            return Ok(false);
+        }
+        d.clear_mhc2_slots(key, restore_profile)?;
+        self.note_mhc2(key, None)?;
+        Ok(true)
+    }
+
     pub fn ddc_backoff_remaining_secs(&self, key: &str) -> u64 {
         let now = Instant::now();
         self.color_lock
@@ -526,8 +580,26 @@ impl Engine {
         nvapi::matrix_equals(cur.as_ref(), &Self::matrix_for(d, &p.adjust))
     }
 
-    pub fn describe_gpu_color(d: &Display, cfg: &AppConfig) -> GpuColor {
-        match nvapi::display_id(&d.gdi_name) {
+    pub fn describe_gpu_color(&self, d: &Display, cfg: &AppConfig) -> GpuColor {
+        let key = monitor_key(d);
+        let nvapi_res = nvapi::display_id(&d.gdi_name);
+        let nvapi_state = nvapi_res.as_ref().ok().map(|&id| nvapi::query_active(id));
+        if let Some(st) = self.loaded_mhc2(key) {
+            if Self::mhc2_matches_live(d, &st) {
+                match nvapi_state {
+                    Some(Ok((true, _))) => return GpuColor::Custom,
+                    Some(Err(e)) => return GpuColor::Unreadable(e),
+                    Some(Ok((false, _))) | None => {
+                        let matched = cfg.color_presets.iter().find(|p| {
+                            p.adjust == st.adjust && st.primaries == d.effective_primaries()
+                        });
+                        return matched
+                            .map_or(GpuColor::Custom, |p| GpuColor::Mhc2(p.name.clone()));
+                    }
+                }
+            }
+        }
+        match nvapi_res {
             Err(e) => GpuColor::Unreadable(e),
             Ok(id) => {
                 let Some(cur) = nvapi::read_matrix(id) else {
@@ -541,7 +613,125 @@ impl Engine {
         }
     }
 
-    /// Applies a single color preset to a display (GPU CSC + Dithering + batched 6-Axis & Brightness DDC).
+    fn apply_mhc2_locked(
+        &self,
+        d: &Display,
+        p: &ColorPreset,
+        force: bool,
+        nvapi_id: Option<u32>,
+        tracker: &mut ColorTracker,
+    ) -> Result<Option<String>, String> {
+        let key = monitor_key(d);
+        if d.mhc2_supported() != Some(true) {
+            return Err(format!(
+                "{}: Windows MHC2 hardware color pipeline is not supported on this display",
+                d.label()
+            ));
+        }
+
+        // Prevent silent double transforms: require confirmed inactive NVAPI CSC (or clear it).
+        if let Some(id) = nvapi_id {
+            match nvapi::query_active(id) {
+                Ok((false, _)) => {
+                    tracker.last_applied.remove(&id);
+                    self.note_loaded_color(key, None);
+                }
+                Ok((true, _)) => match nvapi::disable(id) {
+                    Ok(()) => {
+                        tracker.last_applied.remove(&id);
+                        self.note_loaded_color(key, None);
+                    }
+                    Err((_, off_err)) => {
+                        return Err(format!(
+                            "{}: NVAPI still holds an active color transform and refused clear \
+                             ({off_err}); restart Windows once or roll back below R590 so MHC2 \
+                             can take over without double color transforms",
+                            d.label()
+                        ));
+                    }
+                },
+                Err(read_err) => {
+                    return Err(format!(
+                        "{}: could not confirm NVAPI CSC is inactive before applying MHC2 ({read_err})",
+                        d.label()
+                    ));
+                }
+            }
+        }
+
+        let prev = self.loaded_mhc2(key);
+        if !force
+            && prev
+                .as_ref()
+                .is_some_and(|st| Self::mhc2_matches_preset(d, p, st))
+        {
+            return Ok(None);
+        }
+
+        let primaries = d.effective_primaries();
+        let m_rgb = build_matrix(&p.adjust, primaries);
+        let edid = read_edid_info(&d.device_path);
+        let min_nits = edid
+            .hdr
+            .as_ref()
+            .and_then(|h| h.min_luminance_nits)
+            .unwrap_or(0.0);
+        let peak_nits = edid
+            .hdr
+            .as_ref()
+            .and_then(|h| h.max_luminance_nits)
+            .unwrap_or(100.0);
+        let max_avg_nits = edid
+            .hdr
+            .as_ref()
+            .and_then(|h| h.max_frame_avg_nits)
+            .unwrap_or(peak_nits);
+        let bytes = mhc2::build_profile(
+            &format!("{} {}", d.label(), p.name),
+            &m_rgb,
+            &p.adjust,
+            min_nits,
+            peak_nits,
+            max_avg_nits,
+        );
+        let live_cur = d.read_sdr_profile();
+        let slot_ref = live_cur
+            .as_deref()
+            .filter(|cur| mhc2::is_slot_for(key, cur))
+            .or_else(|| prev.as_ref().map(|st| st.profile_file.as_str()));
+        let next_file = mhc2::next_slot(key, slot_ref);
+        d.install_and_set_mhc2(&next_file, &bytes)
+            .map_err(|e| format!("{}: color \"{}\" via MHC2 failed ({e})", d.label(), p.name))?;
+
+        if let Some(old) = slot_ref {
+            if !old.eq_ignore_ascii_case(&next_file) {
+                d.uninstall_mhc2_slot(old);
+            }
+        }
+        self.note_mhc2(
+            key,
+            Some(Mhc2State {
+                profile_file: next_file,
+                adjust: p.adjust.clone(),
+                preset_name: p.name.clone(),
+                primaries,
+            }),
+        )
+        .map_err(|e| format!("{}: MHC2 applied but state save failed ({e})", d.label()))?;
+        if let Some(id) = nvapi_id {
+            tracker.last_applied.remove(&id);
+            tracker.watch_backoff.remove(&id);
+        }
+        tracker.mhc2_backoff.remove(key);
+        self.note_loaded_color(key, None);
+        Ok(Some(format!(
+            "{}: color \"{}\" via MHC2",
+            d.label(),
+            p.name
+        )))
+    }
+
+    /// Applies a single color preset to a display (GPU CSC or MHC2 + Dithering + batched DDC).
     pub fn apply_preset(
         &self,
         d: &Display,
@@ -549,7 +739,17 @@ impl Engine {
         force: bool,
         gpu_only: bool,
     ) -> Report {
-        self.apply_preset_inner(d, p, force, gpu_only, false).report
+        let configured_icc = d.def.as_ref().and_then(|def| {
+            self.active_profile()
+                .and_then(|prof| prof.settings.get(&def.key).cloned())
+                .and_then(|s| s.sdr_icc_profile)
+                .filter(|x| !x.is_empty())
+        });
+        let restore = configured_icc
+            .as_deref()
+            .or(Some("sRGB Color Space Profile.icm"));
+        self.apply_preset_inner(d, p, force, gpu_only, false, restore)
+            .report
     }
 
     fn apply_preset_inner(
@@ -559,11 +759,16 @@ impl Engine {
         force: bool,
         gpu_only: bool,
         soft_not_supported: bool,
+        restore_icc: Option<&str>,
     ) -> PresetOutcome {
         let mut out = PresetOutcome::default();
-        let dither = self.config.read().map(|c| c.dither).unwrap_or(true);
+        let (dither, backend) = self
+            .config
+            .read()
+            .map(|c| (c.dither, c.color_backend))
+            .unwrap_or((true, ColorBackend::Auto));
 
-        let id = {
+        let nvapi_id_opt = {
             let Ok(mut tracker) = self.color_lock.lock() else {
                 out.other_failed = true;
                 out.report
@@ -582,74 +787,150 @@ impl Engine {
             if mode.is_hdr() {
                 return out;
             }
-            let id = match nvapi::display_id(&d.gdi_name) {
-                Ok(id) => id,
-                Err(e) => {
-                    out.other_failed = true;
-                    out.report.fail(format!("{}: {e}", d.label()));
-                    return out;
-                }
+
+            let key = monitor_key(d);
+            let nvapi_id = nvapi::display_id(&d.gdi_name);
+            let nvapi_id_ok = nvapi_id.as_ref().ok().copied();
+            let tracked_mhc2 = self.loaded_mhc2(key).is_some();
+            let active_mhc2 = self
+                .loaded_mhc2(key)
+                .is_some_and(|st| Self::mhc2_matches_live(d, &st))
+                || d.read_sdr_profile()
+                    .is_some_and(|cur| mhc2::is_slot_for(key, &cur));
+            let nvapi_active =
+                nvapi_id_ok.is_some_and(|id| matches!(nvapi::query_active(id), Ok((true, _))));
+            let use_mhc2_directly = match backend {
+                ColorBackend::Mhc2 => true,
+                ColorBackend::Nvapi => false,
+                ColorBackend::Auto => nvapi_id_ok.is_none() || (active_mhc2 && !nvapi_active),
             };
 
-            let m = Self::matrix_for(d, &p.adjust);
-            // Fix Bug 2: Never blindly rewrite an already-matching non-LUT matrix on startup/reconnect!
-            let action = gpu_action(
-                Some(&p.adjust),
-                nvapi::matrix_equals(nvapi::read_matrix(id).as_ref(), &m),
-                self.loaded_color(monitor_key(d)).as_ref(),
-                tracker.last_applied.get(&id),
-                force,
-            );
-            out.csc_attempted = true;
-            let result = match action {
-                GpuAction::Keep => Ok(false),
-                _ => write_gpu_color(id, &m, &p.adjust, action).map(|()| true),
-            };
-            match result {
-                Ok(written) => {
-                    tracker.last_applied.insert(id, p.adjust.clone());
-                    tracker.watch_backoff.remove(&id);
-                    self.note_loaded_color(monitor_key(d), Some(&p.adjust));
-                    if written {
-                        out.report
-                            .done(format!("{}: color \"{}\"", d.label(), p.name));
+            if use_mhc2_directly {
+                out.csc_attempted = true;
+                match self.apply_mhc2_locked(d, p, force, nvapi_id_ok, &mut tracker) {
+                    Ok(Some(msg)) => {
+                        out.report.used_mhc2 = true;
+                        out.report.done(msg);
+                    }
+                    Ok(None) => {
+                        out.report.used_mhc2 = true;
+                    }
+                    Err(msg) => {
+                        out.other_failed = true;
+                        out.report.fail(msg);
                     }
                 }
-                Err((rc, err)) => {
-                    // If a ResetThenWrite / -104 retry cleared CSC before set_csc failed,
-                    // keep state.gpu_color and last_applied honest.
-                    if matches!(nvapi::query_active(id), Ok((false, _))) {
-                        tracker.last_applied.remove(&id);
-                        self.note_loaded_color(monitor_key(d), None);
-                    }
-                    let line = format!("{}: color \"{}\" ({err})", d.label(), p.name);
-                    if rc == nvapi::NVAPI_NOT_SUPPORTED {
-                        if soft_not_supported {
-                            out.report
-                                .warn(format!("{line} (post-HDR driver limitation)"));
-                        } else {
-                            out.csc_not_supported_line = Some(line.clone());
-                            out.report.fail(line);
-                        }
-                    } else {
+            } else {
+                let id = match nvapi_id {
+                    Ok(id) => id,
+                    Err(e) => {
                         out.other_failed = true;
-                        out.report.fail(line);
+                        out.report.fail(format!("{}: {e}", d.label()));
+                        return out;
+                    }
+                };
+                let mut need_clear_mhc2 = active_mhc2 || tracked_mhc2;
+                if backend == ColorBackend::Nvapi && need_clear_mhc2 {
+                    if let Err(e) = self.clear_mhc2(d, restore_icc) {
+                        out.other_failed = true;
+                        out.report.fail(format!("{}: {e}", d.label()));
+                        return out;
+                    }
+                    need_clear_mhc2 = false;
+                }
+
+                let m = Self::matrix_for(d, &p.adjust);
+                // Never blindly rewrite an already-matching non-LUT matrix on startup/reconnect.
+                let action = gpu_action(
+                    Some(&p.adjust),
+                    nvapi::matrix_equals(nvapi::read_matrix(id).as_ref(), &m),
+                    self.loaded_color(key).as_ref(),
+                    tracker.last_applied.get(&id),
+                    force,
+                );
+                out.csc_attempted = true;
+                let result = match action {
+                    GpuAction::Keep => Ok(false),
+                    _ => write_gpu_color(id, &m, &p.adjust, action).map(|()| true),
+                };
+                match result {
+                    Ok(written) => {
+                        // Record live NVAPI state immediately so state.json reflects truth even
+                        // if removing an old MHC2 profile fails right after.
+                        tracker.last_applied.insert(id, p.adjust.clone());
+                        tracker.watch_backoff.remove(&id);
+                        tracker.mhc2_backoff.remove(key);
+                        self.note_loaded_color(key, Some(&p.adjust));
+                        if need_clear_mhc2 {
+                            if let Err(e) = self.clear_mhc2(d, restore_icc) {
+                                out.other_failed = true;
+                                out.report.fail(format!("{}: {e}", d.label()));
+                                return out;
+                            }
+                        }
+                        if written {
+                            out.report
+                                .done(format!("{}: color \"{}\"", d.label(), p.name));
+                        }
+                    }
+                    Err((rc, err)) => {
+                        // If a ResetThenWrite / -104 retry cleared CSC before set_csc failed,
+                        // keep state.gpu_color and last_applied honest.
+                        if matches!(nvapi::query_active(id), Ok((false, _))) {
+                            tracker.last_applied.remove(&id);
+                            self.note_loaded_color(key, None);
+                        }
+                        let try_mhc2 = backend == ColorBackend::Auto
+                            && rc == nvapi::NVAPI_NOT_SUPPORTED
+                            && d.mhc2_supported() == Some(true);
+                        if try_mhc2 {
+                            match self.apply_mhc2_locked(d, p, force, Some(id), &mut tracker) {
+                                Ok(Some(msg)) => {
+                                    out.report.used_mhc2 = true;
+                                    out.report.done(msg);
+                                }
+                                Ok(None) => {
+                                    out.report.used_mhc2 = true;
+                                }
+                                Err(mhc2_err) => {
+                                    // MHC2 failure is a real error, never a soft post-HDR -104 note.
+                                    out.other_failed = true;
+                                    out.report.fail(mhc2_err);
+                                }
+                            }
+                        } else {
+                            let line = format!("{}: color \"{}\" ({err})", d.label(), p.name);
+                            if rc == nvapi::NVAPI_NOT_SUPPORTED {
+                                if soft_not_supported {
+                                    out.report
+                                        .warn(format!("{line} (post-HDR driver limitation)"));
+                                } else {
+                                    out.csc_not_supported_line = Some(line.clone());
+                                    out.report.fail(line);
+                                }
+                            } else {
+                                out.other_failed = true;
+                                out.report.fail(line);
+                            }
+                        }
                     }
                 }
             }
-            id
+            nvapi_id_ok
             // `tracker` (`self.color_lock`) is dropped here BEFORE DDC backoff helpers acquire it.
         };
 
         if dither {
-            out.dither_checked = true;
-            match nvapi::ensure_dither_8bit_temporal(id) {
-                Ok(Some(dm)) => out.report.done(format!("{}: {dm}", d.label())),
-                Ok(None) => {}
-                Err(e) => {
-                    let line = format!("{}: {e}", d.label());
-                    out.dither_failed_line = Some(line.clone());
-                    out.report.dithering_failed(line);
+            if let Some(id) = nvapi_id_opt {
+                out.dither_checked = true;
+                match nvapi::ensure_dither_8bit_temporal(id) {
+                    Ok(Some(dm)) => out.report.done(format!("{}: {dm}", d.label())),
+                    Ok(None) => {}
+                    Err(e) => {
+                        let line = format!("{}: {e}", d.label());
+                        out.dither_failed_line = Some(line.clone());
+                        out.report.dithering_failed(line);
+                    }
                 }
             }
         }
@@ -762,21 +1043,76 @@ impl Engine {
         Ok(active)
     }
 
-    pub fn disable_gpu_color(&self, d: &Display) -> Report {
-        self.disable_gpu_color_inner(d, false)
+    /// Disables GPU color (NVAPI + managed MHC2 profiles) across readable SDR displays
+    /// and clears active profile without touching config.json.
+    pub fn safe_reset(&self) -> Report {
+        let mut rep = Report::default();
+        let mut cleared_keys = Vec::new();
+        for d in self.displays() {
+            let (r, was_sdr_checked) =
+                self.disable_gpu_color_tracked(&d, false, Some("sRGB Color Space Profile.icm"));
+            if was_sdr_checked && !r.failed {
+                cleared_keys.push(monitor_key(&d).to_string());
+            }
+            rep.lines.extend(r.lines);
+            rep.failed |= r.failed;
+            rep.warnings.extend(r.warnings);
+        }
+        if !rep.failed {
+            if let Err(e) = self.update_state(|st| {
+                st.active_profile = None;
+                for k in &cleared_keys {
+                    st.mhc2_color.remove(k);
+                }
+            }) {
+                rep.failed = true;
+                rep.lines.push(format!("State reset failed: {e}"));
+            } else {
+                rep.lines.push(
+                    "GPU color disabled and active profile cleared (config.json unchanged).".into(),
+                );
+            }
+        } else {
+            rep.lines.push(
+                "Active profile and remaining GPU color entries were kept because at least one \
+                 display could not be reset."
+                    .into(),
+            );
+        }
+        rep
     }
 
-    fn disable_gpu_color_inner(&self, d: &Display, soft_not_supported: bool) -> Report {
+    fn disable_gpu_color_inner(
+        &self,
+        d: &Display,
+        soft_not_supported: bool,
+        restore_icc: Option<&str>,
+    ) -> Report {
+        self.disable_gpu_color_tracked(d, soft_not_supported, restore_icc)
+            .0
+    }
+
+    fn disable_gpu_color_tracked(
+        &self,
+        d: &Display,
+        soft_not_supported: bool,
+        restore_icc: Option<&str>,
+    ) -> (Report, bool) {
         let mut report = Report::default();
         let Ok(mut tracker) = self.color_lock.lock() else {
             report.fail(format!("{}: internal color lock unavailable", d.label()));
-            return report;
+            return (report, false);
         };
         if d.read_color().is_hdr_or_unknown() {
-            return report;
+            return (report, false);
+        }
+        match self.clear_mhc2(d, restore_icc) {
+            Ok(true) => report.done(format!("{}: MHC2 profile removed", d.label())),
+            Ok(false) => {}
+            Err(e) => report.fail(format!("{}: {e}", d.label())),
         }
         let Ok(id) = nvapi::display_id(&d.gdi_name) else {
-            return report;
+            return (report, true);
         };
         let active = nvapi::query_active(id).map(|(on, _)| on);
         let mut raw_rc = 0i32;
@@ -804,7 +1140,7 @@ impl Engine {
             }
             Err(e) => report.fail(format!("{}: {e}", d.label())),
         }
-        report
+        (report, true)
     }
 
     /// Applies a profile, changing only settings that deviate from desired state.
@@ -909,21 +1245,28 @@ impl Engine {
                 }
             }
 
-            if let Some(ref icc) = s.sdr_icc_profile {
-                if !icc.is_empty() {
-                    let cur = d.read_sdr_profile();
-                    if cur
-                        .as_deref()
-                        .map(|x| !x.eq_ignore_ascii_case(icc))
-                        .unwrap_or(true)
-                    {
-                        let res = d.set_sdr_profile(icc);
-                        let line = format!(
-                            "{}: color profile {} → {icc}",
-                            d.label(),
-                            cur.as_deref().unwrap_or("-")
-                        );
-                        changes.written(line, res);
+            let managed_mhc2_expected = s.hdr != Some(true)
+                && s.color_preset.as_deref().is_some_and(|n| !n.is_empty())
+                && (cfg.color_backend == ColorBackend::Mhc2
+                    || (cfg.color_backend == ColorBackend::Auto
+                        && self.loaded_mhc2(key).is_some()));
+            if !managed_mhc2_expected {
+                if let Some(ref icc) = s.sdr_icc_profile {
+                    if !icc.is_empty() {
+                        let cur = d.read_sdr_profile();
+                        if cur
+                            .as_deref()
+                            .map(|x| !x.eq_ignore_ascii_case(icc))
+                            .unwrap_or(true)
+                        {
+                            let res = d.set_sdr_profile(icc);
+                            let line = format!(
+                                "{}: color profile {} → {icc}",
+                                d.label(),
+                                cur.as_deref().unwrap_or("-")
+                            );
+                            changes.written(line, res);
+                        }
                     }
                 }
             }
@@ -1170,13 +1513,24 @@ impl Engine {
         if mode.is_hdr() {
             return report;
         }
+        let restore = s
+            .sdr_icc_profile
+            .as_deref()
+            .filter(|x| !x.is_empty())
+            .or(Some("sRGB Color Space Profile.icm"));
         if s.hdr == Some(true) {
-            return self.disable_gpu_color_inner(d, true);
+            return self.disable_gpu_color_inner(d, true, restore);
         }
         let Some(preset_name) = s.color_preset.as_deref().filter(|n| !n.is_empty()) else {
-            let loaded = self.loaded_color(monitor_key(d));
+            let key = monitor_key(d);
+            match self.clear_mhc2(d, restore) {
+                Ok(true) => report.done(format!("{}: MHC2 profile removed", d.label())),
+                Ok(false) => {}
+                Err(e) => report.fail(format!("{}: {e}", d.label())),
+            }
+            let loaded = self.loaded_color(key);
             if gpu_action(None, false, loaded.as_ref(), None, force_lut) == GpuAction::Disable {
-                report.add(self.disable_gpu_color(d));
+                report.add(self.disable_gpu_color_inner(d, false, restore));
             }
             return report;
         };
@@ -1193,7 +1547,7 @@ impl Engine {
             .map(|m| m.to_ascii_lowercase().starts_with("creator"))
             .unwrap_or(false)
         {
-            let off = self.disable_gpu_color(d);
+            let off = self.disable_gpu_color_inner(d, false, restore);
             report.done(format!(
                 "{} is set to Creator/sRGB in its own menu: GPU color off (it would apply twice).",
                 d.label()
@@ -1201,12 +1555,12 @@ impl Engine {
             report.add(off);
             return report;
         }
-        let first = self.apply_preset_inner(d, preset, force_lut, false, false);
+        let first = self.apply_preset_inner(d, preset, force_lut, false, false, restore);
         let merged = if just_left_hdr && first.csc_not_supported_line.is_some() {
             // Give NVIDIA R590+/R620 pipeline extra time to settle after HDR exit and retry CSC once
             // without re-running DDC writes or turning successful DDC lines into failures.
             thread::sleep(Duration::from_millis(1500));
-            let retry = self.apply_preset_inner(d, preset, true, true, true);
+            let retry = self.apply_preset_inner(d, preset, true, true, true, restore);
             merge_post_hdr_retry(first, retry)
         } else {
             first.report
@@ -1246,12 +1600,93 @@ impl Engine {
             let Some(preset) = cfg.find_preset(preset_name) else {
                 continue;
             };
+            let restore = s
+                .sdr_icc_profile
+                .as_deref()
+                .filter(|x| !x.is_empty())
+                .or(Some("sRGB Color Space Profile.icm"));
+            let mhc2_mode = cfg.color_backend == ColorBackend::Mhc2
+                || (cfg.color_backend == ColorBackend::Auto
+                    && self.loaded_mhc2(&def.key).is_some());
+            let now = Instant::now();
+            if mhc2_mode {
+                let live_ok = self
+                    .loaded_mhc2(&def.key)
+                    .is_some_and(|st| Self::mhc2_matches_preset(&d, preset, &st));
+                let nvapi_clear = nvapi::display_id(&d.gdi_name)
+                    .ok()
+                    .is_none_or(|id| matches!(nvapi::query_active(id), Ok((false, _))));
+                if live_ok && nvapi_clear {
+                    if let Ok(mut t) = self.color_lock.lock() {
+                        t.mhc2_backoff.remove(&def.key);
+                    }
+                    continue;
+                }
+                if let Ok(t) = self.color_lock.lock() {
+                    if t.mhc2_backoff
+                        .get(&def.key)
+                        .is_some_and(|b| now < b.next_retry)
+                    {
+                        continue;
+                    }
+                }
+                if self
+                    .detect_osd_mode_checked(&d)
+                    .as_deref()
+                    .map(|mode| mode.to_ascii_lowercase().starts_with("creator"))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if self.lab_active.load(Ordering::Acquire) || d.read_color().is_hdr_or_unknown() {
+                    continue;
+                }
+                let rep = self
+                    .apply_preset_inner(&d, preset, false, true, false, restore)
+                    .report;
+                if rep.failed {
+                    let msg = rep.lines.join("; ");
+                    if let Ok(mut t) = self.color_lock.lock() {
+                        let entry =
+                            t.mhc2_backoff
+                                .entry(def.key.clone())
+                                .or_insert_with(|| BackoffState {
+                                    consecutive_errors: 0,
+                                    next_retry: now,
+                                    last_error_msg: String::new(),
+                                });
+                        entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
+                        let secs = match entry.consecutive_errors {
+                            1 => 15,
+                            2 => 45,
+                            3 => 120,
+                            _ => 300,
+                        };
+                        entry.next_retry = now + Duration::from_secs(secs);
+                        if entry.last_error_msg != msg || entry.consecutive_errors == 1 {
+                            entry.last_error_msg = msg.clone();
+                            msgs.push(format!("{msg} (backing off)"));
+                        }
+                    }
+                } else {
+                    if let Ok(mut t) = self.color_lock.lock() {
+                        t.mhc2_backoff.remove(&def.key);
+                    }
+                    if !rep.lines.is_empty() {
+                        msgs.push(rep.lines.join("; "));
+                    }
+                }
+                continue;
+            }
             let Ok(id) = nvapi::display_id(&d.gdi_name) else {
                 continue;
             };
 
             let m = Self::matrix_for(&d, &preset.adjust);
-            if nvapi::matrix_equals(nvapi::read_matrix(id).as_ref(), &m) {
+            let stale_mhc2 = self.loaded_mhc2(&def.key).is_some()
+                || d.read_sdr_profile()
+                    .is_some_and(|cur| mhc2::is_slot_for(&def.key, &cur));
+            if !stale_mhc2 && nvapi::matrix_equals(nvapi::read_matrix(id).as_ref(), &m) {
                 if let Ok(mut t) = self.color_lock.lock() {
                     t.watch_backoff.remove(&id);
                 }
@@ -1259,12 +1694,18 @@ impl Engine {
             }
 
             // Respect exponential backoff if previous apply failed (e.g. -104 during standby/DRM)
-            let now = Instant::now();
             if let Ok(t) = self.color_lock.lock() {
                 if let Some(b) = t.watch_backoff.get(&id) {
                     if now < b.next_retry {
                         continue;
                     }
+                }
+                if stale_mhc2
+                    && t.mhc2_backoff
+                        .get(&def.key)
+                        .is_some_and(|b| now < b.next_retry)
+                {
+                    continue;
                 }
             }
 
@@ -1274,6 +1715,45 @@ impl Engine {
                 .map(|mode| mode.to_ascii_lowercase().starts_with("creator"))
                 .unwrap_or(false)
             {
+                continue;
+            }
+
+            // When migrating away from MHC2 (e.g. backend switched to Nvapi), delegate to
+            // `apply_preset_inner` so MHC2 is cleared before NVAPI CSC is written.
+            if stale_mhc2 {
+                if self.lab_active.load(Ordering::Acquire) || d.read_color().is_hdr_or_unknown() {
+                    continue;
+                }
+                let rep = self
+                    .apply_preset_inner(&d, preset, false, true, false, restore)
+                    .report;
+                if rep.failed {
+                    let msg = rep.lines.join("; ");
+                    if let Ok(mut t) = self.color_lock.lock() {
+                        let entry =
+                            t.mhc2_backoff
+                                .entry(def.key.clone())
+                                .or_insert_with(|| BackoffState {
+                                    consecutive_errors: 0,
+                                    next_retry: now,
+                                    last_error_msg: String::new(),
+                                });
+                        entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
+                        let secs = match entry.consecutive_errors {
+                            1 => 15,
+                            2 => 45,
+                            3 => 120,
+                            _ => 300,
+                        };
+                        entry.next_retry = now + Duration::from_secs(secs);
+                        if entry.last_error_msg != msg || entry.consecutive_errors == 1 {
+                            entry.last_error_msg = msg.clone();
+                            msgs.push(format!("{msg} (backing off)"));
+                        }
+                    }
+                } else if !rep.lines.is_empty() {
+                    msgs.push(rep.lines.join("; "));
+                }
                 continue;
             }
 
@@ -1306,28 +1786,68 @@ impl Engine {
                             t.last_applied.remove(&id);
                             self.note_loaded_color(&def.key, None);
                         }
-                        let msg = format!("{}: color \"{}\" ({err})", d.label(), preset.name);
-                        let mut should_log = true;
-                        let entry = t.watch_backoff.entry(id).or_insert_with(|| BackoffState {
-                            consecutive_errors: 0,
-                            next_retry: now,
-                            last_error_msg: String::new(),
-                        });
-                        entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
-                        let secs = match entry.consecutive_errors {
-                            1 => 15,
-                            2 => 45,
-                            3 => 120,
-                            _ => 300,
-                        };
-                        entry.next_retry = now + Duration::from_secs(secs);
-                        if entry.last_error_msg == msg && entry.consecutive_errors > 1 {
-                            should_log = false;
+                        if cfg.color_backend == ColorBackend::Auto
+                            && rc == nvapi::NVAPI_NOT_SUPPORTED
+                            && d.mhc2_supported() == Some(true)
+                        {
+                            match self.apply_mhc2_locked(&d, preset, false, Some(id), &mut t) {
+                                Ok(Some(m)) => {
+                                    drop(t);
+                                    if cfg.dither
+                                        && !self.lab_active.load(Ordering::Acquire)
+                                        && !d.read_color().is_hdr_or_unknown()
+                                    {
+                                        let _ = nvapi::ensure_dither_8bit_temporal(id);
+                                    }
+                                    msgs.push(m);
+                                    continue;
+                                }
+                                Ok(None) => continue,
+                                Err(mhc2_err) => {
+                                    let entry =
+                                        t.watch_backoff.entry(id).or_insert_with(|| BackoffState {
+                                            consecutive_errors: 0,
+                                            next_retry: now,
+                                            last_error_msg: String::new(),
+                                        });
+                                    entry.consecutive_errors =
+                                        entry.consecutive_errors.saturating_add(1);
+                                    let secs = match entry.consecutive_errors {
+                                        1 => 15,
+                                        2 => 45,
+                                        3 => 120,
+                                        _ => 300,
+                                    };
+                                    entry.next_retry = now + Duration::from_secs(secs);
+                                    let should_log = entry.last_error_msg != mhc2_err
+                                        || entry.consecutive_errors == 1;
+                                    entry.last_error_msg = mhc2_err.clone();
+                                    Err((mhc2_err, should_log))
+                                }
+                            }
                         } else {
-                            entry.last_error_msg = msg.clone();
+                            let msg = format!("{}: color \"{}\" ({err})", d.label(), preset.name);
+                            let mut should_log = true;
+                            let entry = t.watch_backoff.entry(id).or_insert_with(|| BackoffState {
+                                consecutive_errors: 0,
+                                next_retry: now,
+                                last_error_msg: String::new(),
+                            });
+                            entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
+                            let secs = match entry.consecutive_errors {
+                                1 => 15,
+                                2 => 45,
+                                3 => 120,
+                                _ => 300,
+                            };
+                            entry.next_retry = now + Duration::from_secs(secs);
+                            if entry.last_error_msg == msg && entry.consecutive_errors > 1 {
+                                should_log = false;
+                            } else {
+                                entry.last_error_msg = msg.clone();
+                            }
+                            Err((msg, should_log))
                         }
-                        let _ = rc;
-                        Err((msg, should_log))
                     }
                 }
             };
@@ -1403,34 +1923,90 @@ impl Engine {
                     ));
                 }
             }
-            if let Some(ref icc) = s.sdr_icc_profile {
-                if !icc.is_empty() {
-                    let cur = d.read_sdr_profile();
-                    if cur
-                        .as_deref()
-                        .map(|x| !x.eq_ignore_ascii_case(icc))
-                        .unwrap_or(true)
-                    {
-                        diffs.push(format!(
-                            "{}: color profile is {}, should be {icc}",
-                            d.label(),
-                            cur.as_deref().unwrap_or("-")
-                        ));
+            let nvapi_state = nvapi::display_id(&d.gdi_name).ok().map(nvapi::query_active);
+            let nvapi_active = matches!(nvapi_state, Some(Ok((true, _))));
+            let nvapi_unreadable = matches!(nvapi_state, Some(Err(_)));
+            let mhc2_active = s.hdr != Some(true)
+                && s.color_preset.as_deref().is_some_and(|n| !n.is_empty())
+                && self
+                    .loaded_mhc2(&def.key)
+                    .is_some_and(|st| Self::mhc2_matches_live(&d, &st));
+            let skip_icc_check = mhc2_active
+                || (s.hdr != Some(true)
+                    && s.color_preset.as_deref().is_some_and(|n| !n.is_empty())
+                    && cfg.color_backend == ColorBackend::Mhc2);
+            if !skip_icc_check {
+                if let Some(ref icc) = s.sdr_icc_profile {
+                    if !icc.is_empty() {
+                        let cur = d.read_sdr_profile();
+                        if cur
+                            .as_deref()
+                            .map(|x| !x.eq_ignore_ascii_case(icc))
+                            .unwrap_or(true)
+                        {
+                            diffs.push(format!(
+                                "{}: color profile is {}, should be {icc}",
+                                d.label(),
+                                cur.as_deref().unwrap_or("-")
+                            ));
+                        }
                     }
                 }
+            }
+            if mhc2_active && nvapi_active && s.hdr != Some(true) && !c.is_hdr_or_unknown() {
+                diffs.push(format!(
+                    "{}: both MHC2 and NVAPI CSC are active (double color transform)",
+                    d.label()
+                ));
+            } else if mhc2_active
+                && nvapi_unreadable
+                && s.hdr != Some(true)
+                && !c.is_hdr_or_unknown()
+            {
+                diffs.push(format!(
+                    "{}: MHC2 is active but NVAPI CSC state could not be read",
+                    d.label()
+                ));
+            } else if mhc2_active
+                && cfg.color_backend == ColorBackend::Nvapi
+                && s.hdr != Some(true)
+                && !c.is_hdr_or_unknown()
+            {
+                diffs.push(format!(
+                    "{}: MHC2 profile is active, backend is set to NVAPI CSC",
+                    d.label()
+                ));
             }
             if let Some(ref preset_name) = s.color_preset {
                 if !preset_name.is_empty() && s.hdr != Some(true) && !c.is_hdr_or_unknown() {
                     if let Some(p) = cfg.find_preset(preset_name) {
-                        if !Self::gpu_matches(&d, p)
+                        let in_mhc2 = mhc2_active || cfg.color_backend == ColorBackend::Mhc2;
+                        let matches_now = if mhc2_active {
+                            !nvapi_active
+                                && !nvapi_unreadable
+                                && cfg.color_backend != ColorBackend::Nvapi
+                                && self
+                                    .loaded_mhc2(&def.key)
+                                    .is_some_and(|st| Self::mhc2_matches_preset(&d, p, &st))
+                        } else if cfg.color_backend == ColorBackend::Mhc2 {
+                            false
+                        } else {
+                            Self::gpu_matches(&d, p)
+                        };
+                        if !matches_now
                             && !self
                                 .detect_osd_mode_checked(&d)
                                 .as_deref()
                                 .map(|m| m.to_ascii_lowercase().starts_with("creator"))
                                 .unwrap_or(false)
                         {
+                            let label = if in_mhc2 {
+                                "Color preset (MHC2)"
+                            } else {
+                                "GPU color"
+                            };
                             diffs.push(format!(
-                                "{}: GPU color does not match \"{}\"",
+                                "{}: {label} does not match \"{}\"",
                                 d.label(),
                                 p.name
                             ));
@@ -1471,10 +2047,7 @@ impl Engine {
                 d.read_app_profile().as_deref().unwrap_or("-")
             ));
             if let Some(ref c) = cfg {
-                out.push_str(&format!(
-                    "  GPU color: {}\n",
-                    Self::describe_gpu_color(d, c)
-                ));
+                out.push_str(&format!("  GPU color: {}\n", self.describe_gpu_color(d, c)));
             }
             let mkey = monitor_key(d);
             if !self.ddc_backoff_allow(mkey) {
@@ -1531,7 +2104,7 @@ impl Engine {
                 let (b_min, b_max) = Self::brightness_bounds(d);
                 let gpu_color = cfg
                     .as_ref()
-                    .map(|c| Self::describe_gpu_color(d, c).to_string());
+                    .map(|c| self.describe_gpu_color(d, c).to_string());
                 let mkey = monitor_key(d);
                 let brightness = if self.ddc_backoff_allow(mkey) {
                     match d.open_ddc() {
@@ -1559,6 +2132,7 @@ impl Engine {
                     "wcg_supported": mode.wcg_supported(),
                     "wcg_user_enabled": mode.wcg_user_enabled(),
                     "policy_limited": mode.policy_limited(),
+                    "mhc2_supported": d.mhc2_supported(),
                     "bits": mode.bits(),
                     "gpu_color": gpu_color,
                     "brightness": brightness,
@@ -1604,10 +2178,16 @@ impl Engine {
             .active_profile()
             .map(|p| self.verify(&p))
             .unwrap_or_default();
+        let color_backend = self
+            .config
+            .read()
+            .map(|c| c.color_backend)
+            .unwrap_or_default();
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "active_profile": active,
             "auto_switch": auto_enabled,
+            "color_backend": color_backend,
             "nvidia_driver": driver,
             "nvapi_available": nvapi_ok,
             "csc_circuit_tripped": csc_breaker_tripped,

@@ -33,6 +33,7 @@ pub struct MonitorSnap {
     pub hdr_user_enabled: bool,
     pub acm_on: bool,
     pub wcg_supported: bool,
+    pub mhc2_supported: Option<bool>,
     pub policy_limited: bool,
     pub gpu: GpuColor,
     pub app_profile: String,
@@ -247,8 +248,9 @@ impl Backend for RealBackend {
                     hdr_user_enabled: color.hdr_user_enabled(),
                     acm_on,
                     wcg_supported: color.wcg_supported(),
+                    mhc2_supported: d.mhc2_supported(),
                     policy_limited: color.policy_limited(),
-                    gpu: Engine::describe_gpu_color(d, &cfg),
+                    gpu: self.engine.describe_gpu_color(d, &cfg),
                     app_profile: d.read_app_profile().unwrap_or_else(|| "-".into()),
                     brightness,
                     brightness_bounds: Engine::brightness_bounds(d),
@@ -339,31 +341,7 @@ impl Backend for RealBackend {
     }
 
     fn safe_reset(&self) -> Report {
-        let mut rep = Report::default();
-        for d in self.engine.displays() {
-            let r = self.engine.disable_gpu_color(&d);
-            rep.lines.extend(r.lines);
-            rep.failed |= r.failed;
-            rep.warnings.extend(r.warnings);
-        }
-        if !rep.failed {
-            if let Err(e) = self.engine.update_state(|st| {
-                st.active_profile = None;
-            }) {
-                rep.failed = true;
-                rep.lines.push(format!("State reset failed: {e}"));
-            } else {
-                rep.lines.push(
-                    "GPU color disabled and active profile cleared (config.json unchanged).".into(),
-                );
-            }
-        } else {
-            rep.lines.push(
-                "Active profile and remaining GPU color entries were kept because at least one \
-                 display could not be reset."
-                    .into(),
-            );
-        }
+        let rep = self.engine.safe_reset();
         let _ = ipc::send_command("reload");
         rep
     }

@@ -12,6 +12,7 @@ mod engine;
 mod ipc;
 mod jellyfin;
 mod mcp;
+mod mhc2;
 mod modesig;
 mod nvapi;
 mod tray;
@@ -692,7 +693,7 @@ fn run_cli(
                         out.push_str(&format!(
                             "{}: GPU color {}\n",
                             cd.label(),
-                            Engine::describe_gpu_color(&cd, &cfg)
+                            engine.describe_gpu_color(&cd, &cfg)
                         ));
                     }
                 }
@@ -715,35 +716,15 @@ fn run_cli(
         }
         "--safe-reset" => {
             let engine = Engine::new(paths);
-            for d in engine.displays() {
-                let rep = engine.disable_gpu_color(&d);
-                if rep.lines.is_empty() {
-                    out.push_str(&format!(
-                        "{}: GPU color already off or skipped\n",
-                        d.label()
-                    ));
-                } else {
-                    out.push_str(&rep.lines.join("\n"));
-                    out.push('\n');
-                }
-                if rep.failed {
-                    code = 1;
-                }
-            }
-            if code == 0 {
-                if let Err(e) = engine.update_state(|st| {
-                    st.active_profile = None;
-                }) {
-                    out.push_str(&format!("State reset failed: {e}\n"));
-                    code = 1;
-                } else {
-                    out.push_str("Active profile cleared (config.json unchanged).\n");
-                }
+            let rep = engine.safe_reset();
+            if rep.lines.is_empty() {
+                out.push_str("GPU color already off\n");
             } else {
-                out.push_str(
-                    "Active profile and remaining GPU color entries kept because at least one \
-                     display could not be reset.\n",
-                );
+                out.push_str(&rep.lines.join("\n"));
+                out.push('\n');
+            }
+            if rep.failed {
+                code = 1;
             }
             let _ = ipc::send_command("reload");
         }

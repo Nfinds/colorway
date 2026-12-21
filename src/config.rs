@@ -57,6 +57,42 @@ fn successor(table: &[(&str, &'static str)], name: &str) -> Option<&'static str>
 
 const MAX_LOG_BYTES: u64 = 1024 * 1024; // 1 MiB log rotation
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum ColorBackend {
+    /// Try NVAPI CSC first; automatically fall back to Windows MHC2 ICC profiles on `-104`.
+    #[default]
+    Auto,
+    /// Use undocumented NVAPI CSC only.
+    Nvapi,
+    /// Use Windows WCS/DWM hardware color profiles (`MHC2` ICC tag) exclusively.
+    Mhc2,
+}
+
+impl ColorBackend {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (NVAPI → MHC2)",
+            Self::Nvapi => "NVAPI CSC",
+            Self::Mhc2 => "Windows MHC2",
+        }
+    }
+}
+
+/// Active Colorway-managed MHC2 ICC profile state recorded per monitor key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Mhc2State {
+    pub profile_file: String,
+    pub adjust: ColorAdjust,
+    pub preset_name: String,
+    pub primaries: Primaries,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct AppConfig {
@@ -64,6 +100,8 @@ pub struct AppConfig {
     pub version: u32,
     #[serde(default = "default_true")]
     pub dither: bool,
+    #[serde(default, skip_serializing_if = "ColorBackend::is_auto")]
+    pub color_backend: ColorBackend,
     #[serde(default = "default_check_interval")]
     pub check_interval_seconds: u32,
     #[serde(default)]
@@ -370,6 +408,9 @@ pub struct AppState {
     /// line all load colours, and the matrix read from the driver says nothing of a ramp.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gpu_color: BTreeMap<String, ColorAdjust>,
+    /// Active Colorway-managed MHC2 ICC profile state per monitor key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mhc2_color: BTreeMap<String, Mhc2State>,
     /// Remembered DDC brightness (%) for SDR profiles per monitor key (restored on HDR exit).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_brightness_sdr: BTreeMap<String, i32>,
@@ -575,6 +616,7 @@ impl AppConfig {
         Self {
             version: CURRENT_VERSION,
             dither: true,
+            color_backend: ColorBackend::Auto,
             check_interval_seconds: 120,
             monitors: discovered,
             profiles: vec![

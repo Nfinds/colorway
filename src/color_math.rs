@@ -170,7 +170,7 @@ pub fn try_inverse(m: &Mat3) -> Option<Mat3> {
     inv.iter().flatten().all(|v| v.is_finite()).then_some(inv)
 }
 
-fn try_rgb_to_xyz(p: Primaries) -> Option<Mat3> {
+pub(crate) fn try_rgb_to_xyz(p: Primaries) -> Option<Mat3> {
     let r = xyz(p.rx, p.ry)?;
     let g = xyz(p.gx, p.gy)?;
     let b = xyz(p.bx, p.by)?;

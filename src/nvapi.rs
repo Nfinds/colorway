@@ -342,6 +342,7 @@ pub fn apply(
 
     let mut c = build_struct();
     let mut rc = unsafe { (a.set_csc)(display_id, &mut c) };
+    let first_rc = rc;
 
     // On some newer NVIDIA drivers, overwriting an active CSC returns -104;
     // try disabling first once if CSC was active and re-apply.
@@ -351,9 +352,20 @@ pub fn apply(
                 let mut c2 = build_struct();
                 rc = unsafe { (a.set_csc)(display_id, &mut c2) };
             }
-            Err(err) => {
-                record_csc_result(display_id, err.0);
-                return Err(err);
+            Err((off_rc, off_err)) => {
+                record_csc_result(display_id, off_rc);
+                let out_rc = if off_rc != NVAPI_NOT_SUPPORTED {
+                    off_rc
+                } else {
+                    first_rc
+                };
+                return Err((
+                    out_rc,
+                    format!(
+                        "Set: {} (clear before retry failed: {off_err})",
+                        error_text(first_rc)
+                    ),
+                ));
             }
         }
     }

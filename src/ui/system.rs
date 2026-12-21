@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Ui};
 
-use crate::config::ModeSignature;
+use crate::config::{ColorBackend, ModeSignature};
 use crate::modesig::{self, Scan};
 
 use super::app::{App, Event, Focus, SHOWN_FOR};
@@ -62,6 +62,7 @@ pub struct System {
     target: Option<Target>,
     /// Why "Remove detection" or its undo did not work.
     problem: Option<String>,
+    backend_problem: Option<String>,
     pub(super) driver: Option<String>,
     exe_path: String,
 }
@@ -75,6 +76,7 @@ impl System {
             learn: Learn::default(),
             target: None,
             problem: None,
+            backend_problem: None,
             driver,
             exe_path,
         }
@@ -224,11 +226,64 @@ impl App {
 
     fn startup(&mut self, ui: &mut Ui) {
         widgets::panel(ui, |ui| {
-            widgets::heading(ui, "Startup");
+            widgets::heading(ui, "Startup & Color Backend");
             if widgets::toggle(ui, self.autostart, "Start with Windows").clicked() {
                 self.set_autostart(!self.autostart);
             }
             widgets::caption(ui, "Starts quietly in the tray");
+            ui.add_space(6.0);
+            widgets::hairline(ui);
+            ui.add_space(4.0);
+            let current = self.cfg.color_backend;
+            let mut chosen = None;
+            widgets::split_row(
+                ui,
+                |ui| {
+                    ui.vertical(|ui| {
+                        widgets::text(
+                            ui,
+                            "Color backend",
+                            theme::strong(),
+                            widgets::tokens(ui).text,
+                        );
+                        widgets::caption(
+                            ui,
+                            "Auto tries NVAPI first and switches to Windows MHC2 ICC profiles on \
+                             driver error -104 (R590+/R620).",
+                        );
+                    });
+                },
+                |ui| {
+                    widgets::picker(ui, "color-backend", current.label(), 200.0, |ui| {
+                        for opt in [ColorBackend::Auto, ColorBackend::Nvapi, ColorBackend::Mhc2] {
+                            if ui.selectable_label(current == opt, opt.label()).clicked() {
+                                chosen = Some(opt);
+                            }
+                        }
+                    });
+                },
+            );
+            if let Some(next) = chosen {
+                if next != current {
+                    match self.backend.change_config(&mut |cfg| {
+                        cfg.color_backend = next;
+                        Ok(())
+                    }) {
+                        Ok(()) => {
+                            self.backend.notify("reload");
+                            self.system.backend_problem = None;
+                            self.sync();
+                            self.reapply_active("color backend changed");
+                        }
+                        Err(e) => {
+                            self.system.backend_problem = Some(format!("Not saved: {e}"));
+                        }
+                    }
+                }
+            }
+            if let Some(problem) = &self.system.backend_problem {
+                widgets::error(ui, problem.clone());
+            }
         });
     }
 

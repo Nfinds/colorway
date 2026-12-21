@@ -710,10 +710,15 @@ impl App {
             .as_deref()
             .and_then(|k| self.active.as_ref().and_then(|p| model::profile_sets(p, k)))
             .unwrap_or_else(|| "Not in active profile".into());
+        let mhc2_txt = match m.mhc2_supported {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
         widgets::text(
             ui,
             format!(
-                "{} · Contrast {contrast_txt} · ACM supported: {} · {profile_target}",
+                "{} · Contrast {contrast_txt} · ACM: {} · MHC2: {mhc2_txt} · {profile_target}",
                 model::mode_tag(m.mode_ok, m.mode, m.bits),
                 if m.wcg_supported { "yes" } else { "no" },
             ),
