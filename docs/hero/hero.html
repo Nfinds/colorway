@@ -30,10 +30,10 @@
     color: var(--ink);
     font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", sans-serif;
     display: grid;
-    grid-template-columns: 600px minmax(0, 1fr);
-    column-gap: 56px;
+    grid-template-columns: 540px minmax(0, 1fr);
+    column-gap: 48px;
     align-items: center;
-    padding: 0 72px;
+    padding: 0 64px;
   }
   .copy { display: flex; flex-direction: column; gap: 28px; }
   .brand {
@@ -78,7 +78,7 @@
   .stats {
     display: flex;
     gap: 36px;
-    padding-top: 8px;
+    padding-top: 16px;
     border-top: 1px solid var(--line);
   }
   .stats div { display: flex; flex-direction: column; gap: 3px; }
@@ -113,15 +113,15 @@
       <span class="pill" id="ver">v1.5.0</span>
     </div>
     <h1>The right picture.<br><span class="muted">For every app.</span></h1>
-    <p class="lede">HDR, GPU color, ICC profiles and monitor DDC/CI settings in one Windows 11 profile — switched automatically by foreground app or local Jellyfin playback.</p>
+    <p class="lede">HDR, GPU color, ICC profiles and monitor DDC/CI settings in one Windows 11 profile — switched automatically by foreground app or Jellyfin playback.</p>
     <div class="stats">
-      <div><b class="a" id="sz">4.2 MB</b><span>single portable exe</span></div>
+      <div><b class="a" id="sz">4.29 MiB</b><span>single portable exe</span></div>
       <div><b>0</b><span>telemetry · accounts</span></div>
-      <div><b>MCP</b><span>safety-bounded</span></div>
+      <div><b>8 MCP</b><span>bounded tools</span></div>
     </div>
   </div>
   <div class="stage">
-    <img class="shot" id="shot" src="../img/displays-dark.png" alt="Colorway displays view">
+    <img class="shot" id="shot" src="../img/displays-dark.png" alt="Colorway Command Desk displays view">
   </div>
 <script>
   const p = new URLSearchParams(location.search);
